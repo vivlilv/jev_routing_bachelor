@@ -3,6 +3,3 @@ dist/
 .env
 .venv/
 __pycache__/
-*.pyc
-spike/traces/
-*.md
