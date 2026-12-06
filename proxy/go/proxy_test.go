@@ -1,17 +1,22 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // ---------- fakes ----------
@@ -59,6 +64,7 @@ type fakeUpstream struct {
 	requests []upstreamRequest
 	status   int
 	reply    string
+	ctype    string // Content-Type of the reply; "" means application/json
 }
 
 func (f *fakeUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -68,7 +74,11 @@ func (f *fakeUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.requests = append(f.requests, upstreamRequest{body: body, auth: r.Header.Get("Authorization")})
 	f.mu.Unlock()
 
-	w.Header().Set("Content-Type", "application/json")
+	ctype := f.ctype
+	if ctype == "" {
+		ctype = "application/json"
+	}
+	w.Header().Set("Content-Type", ctype)
 	w.WriteHeader(f.status)
 	io.WriteString(w, f.reply)
 }
@@ -92,12 +102,17 @@ func newTestProxy(t *testing.T, mode routingMode, answers ...jevAnswer) (*proxy,
 	srv := httptest.NewServer(up)
 	t.Cleanup(srv.Close) // runs when the test ends, like defer for the whole test
 
+	reqLog, err := openRequestLog(filepath.Join(t.TempDir(), "requests.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	p := &proxy{
 		mode:     mode,
 		store:    newSessionStore(),
 		classify: jev.classify,
 		upstream: srv.URL,
 		client:   srv.Client(),
+		logger:   reqLog,
 	}
 	return p, jev, up
 }
@@ -466,4 +481,229 @@ func TestConcurrentSessions(t *testing.T) {
 		}
 	}
 	wg.Wait()
+}
+
+// ---------- request logging ----------
+
+// logLines reads the proxy's request log; each line must be a JSON object.
+// map[string]any (not logRecord) so the tests see which KEYS exist, even when null.
+func logLines(t *testing.T, p *proxy) []map[string]any {
+	t.Helper()
+	data, err := os.ReadFile(p.logger.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("log line is not JSON: %q: %v", line, err)
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+var logKeys = []string{"ts", "session_id", "turn", "last_role", "model", "status", "generation_id",
+	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms"}
+
+func wantKeys(t *testing.T, line map[string]any) {
+	t.Helper()
+	for _, k := range logKeys {
+		if _, ok := line[k]; !ok {
+			t.Errorf("log line misses key %q: %v", k, line)
+		}
+	}
+	if len(line) != len(logKeys) {
+		t.Errorf("log line has %d keys, want %d: %v", len(line), len(logKeys), line)
+	}
+}
+
+const (
+	// one line: a real SSE "data:" payload never contains a newline
+	usageFull = `{"prompt_tokens":194,"completion_tokens":2,"cost":0.95,"prompt_tokens_details":{"cached_tokens":50,"cache_write_tokens":100}}`
+
+	sseWithUsage = `: OPENROUTER PROCESSING
+
+data: {"id":"gen-1","choices":[{"delta":{"content":"hi"}}]}
+
+data: {"id":"gen-1","choices":[]}
+
+data: {"id":"gen-1","choices":[],"usage":` + usageFull + `}
+
+data: [DONE]
+
+`
+)
+
+// Every forwarded request writes exactly one line with every field as a key
+// (even when null): streaming, non-streaming and upstream error.
+func TestRequestLogOneLinePerRequest(t *testing.T) {
+	cases := []struct {
+		name       string
+		status     int
+		ctype      string
+		reply      string
+		wantID     any
+		wantPrompt any
+	}{
+		{"streaming SSE", 200, "text/event-stream", sseWithUsage, "gen-1", float64(194)},
+		{"non-streaming JSON", 200, "application/json", `{"id":"gen-2","usage":` + usageFull + `}`, "gen-2", float64(194)},
+		{"upstream 500 without usage", 500, "application/json", `{"error":{"message":"boom"}}`, nil, nil},
+		{"SSE without any usage", 200, "text/event-stream", "data: {\"id\":\"g\"}\n\ndata: [DONE]\n\n", "g", nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, up := newTestProxy(t, modeSticky, ansEasy)
+			up.status, up.ctype, up.reply = tc.status, tc.ctype, tc.reply
+			rec := send(t, p, "s1", bodyWith(msgsToolTurn))
+			// the body must still reach Pi untouched
+			if rec.Body.String() != tc.reply {
+				t.Errorf("relayed body changed: %q", rec.Body)
+			}
+
+			lines := logLines(t, p)
+			if len(lines) != 1 {
+				t.Fatalf("got %d log lines, want 1", len(lines))
+			}
+			l := lines[0]
+			wantKeys(t, l)
+			if l["status"] != float64(tc.status) || l["session_id"] != "s1" || l["last_role"] != "tool" ||
+				l["model"] != modelByTier["easy"] {
+				t.Errorf("unexpected line: %v", l)
+			}
+			if l["generation_id"] != tc.wantID || l["prompt_tokens"] != tc.wantPrompt {
+				t.Errorf("generation_id/prompt_tokens = %v/%v, want %v/%v",
+					l["generation_id"], l["prompt_tokens"], tc.wantID, tc.wantPrompt)
+			}
+			if _, err := time.Parse(time.RFC3339Nano, l["ts"].(string)); err != nil {
+				t.Errorf("ts is not RFC3339: %v", l["ts"])
+			}
+			if tc.wantPrompt != nil {
+				if l["completion_tokens"] != float64(2) || l["cached_tokens"] != float64(50) ||
+					l["cache_write_tokens"] != float64(100) || l["cost"] != 0.95 {
+					t.Errorf("usage fields wrong: %v", l)
+				}
+			}
+		})
+	}
+}
+
+// A request that never reaches OpenRouter (rejected) is not logged;
+// one where OpenRouter is unreachable is, with status null.
+func TestRequestLogOnlyForwardedRequests(t *testing.T) {
+	p, _, _ := newTestProxy(t, modeSticky, ansEasy)
+	send(t, p, "", bodyWith(msgsFirst)) // rejected: no session id
+	if n := len(logLines(t, p)); n != 0 {
+		t.Fatalf("rejected request logged %d lines", n)
+	}
+	p.upstream = "http://127.0.0.1:1"
+	p.client = http.DefaultClient
+	send(t, p, "s1", bodyWith(msgsFirst))
+	lines := logLines(t, p)
+	if len(lines) != 1 || lines[0]["status"] != nil {
+		t.Errorf("want 1 line with null status, got %v", lines)
+	}
+}
+
+// turn counts 1, 2, 3 within a session and restarts for a new one.
+func TestRequestLogTurnCounter(t *testing.T) {
+	p, _, _ := newTestProxy(t, modeSticky, ansEasy)
+	for _, s := range []string{"A", "A", "B", "A"} {
+		send(t, p, s, bodyWith(msgsFirst))
+	}
+	want := []struct {
+		session string
+		turn    float64
+	}{{"A", 1}, {"A", 2}, {"B", 1}, {"A", 3}}
+	lines := logLines(t, p)
+	if len(lines) != len(want) {
+		t.Fatalf("got %d lines", len(lines))
+	}
+	for i, w := range want {
+		if lines[i]["session_id"] != w.session || lines[i]["turn"] != w.turn {
+			t.Errorf("line %d = %v/%v, want %v/%v", i, lines[i]["session_id"], lines[i]["turn"], w.session, w.turn)
+		}
+	}
+}
+
+// Absent fields are null, not 0; a reported 0 stays 0.
+func TestRequestLogMissingIsNullNotZero(t *testing.T) {
+	cases := []struct {
+		name  string
+		reply string
+		want  map[string]any
+	}{
+		{
+			"no details, no cost",
+			`{"id":"g","usage":{"prompt_tokens":10,"completion_tokens":3}}`,
+			map[string]any{"prompt_tokens": float64(10), "completion_tokens": float64(3),
+				"cached_tokens": nil, "cache_write_tokens": nil, "cost": nil},
+		},
+		{
+			"explicit zeros",
+			`{"id":"g","usage":{"prompt_tokens":10,"completion_tokens":3,"cost":0,"prompt_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}`,
+			map[string]any{"cached_tokens": float64(0), "cache_write_tokens": float64(0), "cost": float64(0)},
+		},
+		{
+			"details without cache_write",
+			`{"id":"g","usage":{"prompt_tokens_details":{"cached_tokens":0}}}`,
+			map[string]any{"cached_tokens": float64(0), "cache_write_tokens": nil, "prompt_tokens": nil},
+		},
+	}
+	for _, tc := range cases {
+		for _, ctype := range []string{"application/json", "text/event-stream"} {
+			t.Run(tc.name+"/"+ctype, func(t *testing.T) {
+				p, _, up := newTestProxy(t, modeSticky, ansEasy)
+				up.ctype, up.reply = ctype, tc.reply
+				if ctype == "text/event-stream" {
+					up.reply = "data: " + tc.reply + "\n\ndata: [DONE]\n\n"
+				}
+				send(t, p, "s1", bodyWith(msgsFirst))
+				l := logLines(t, p)[0]
+				for k, v := range tc.want {
+					if l[k] != v { // l[k] is nil (interface) for JSON null
+						t.Errorf("%s = %#v, want %#v", k, l[k], v)
+					}
+				}
+			})
+		}
+	}
+}
+
+// Secrets must appear neither in the request log nor in the proxy's own log output.
+func TestRequestLogNoSecrets(t *testing.T) {
+	const apiKey, jevKey = "sk-or-TEST-SECRET-123", "jev-TEST-SECRET-456"
+
+	var out bytes.Buffer // capture the standard logger (stderr by default)
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	p, jev, up := newTestProxy(t, modeAdaptive, ansEasy)
+	p.classify = func(ctx context.Context, task string) (jevAnswer, error) {
+		_ = jevKey // like main.go: the key lives in the closure only, never in a log call
+		return jev.classify(ctx, task)
+	}
+	up.ctype, up.reply = "text/event-stream", sseWithUsage
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(bodyWith(msgsFirst)))
+	req.Header.Set("X-Session-Id", "s1")
+	req.Header.Set("Authorization", "Bearer "+apiKey)
+	p.handle(httptest.NewRecorder(), req)
+
+	data, err := os.ReadFile(p.logger.path)
+	if err != nil || len(data) == 0 {
+		t.Fatalf("no request log: %v", err)
+	}
+	for _, secret := range []string{apiKey, jevKey, "Bearer"} {
+		if bytes.Contains(data, []byte(secret)) {
+			t.Errorf("%q found in request log", secret)
+		}
+		if strings.Contains(out.String(), secret) {
+			t.Errorf("%q found in proxy log output", secret)
+		}
+	}
 }

@@ -1,0 +1,135 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"log"
+	"os"
+	"strings"
+	"sync"
+)
+
+// logRecord is one line of the JSON Lines request log.
+//
+// Pointer fields (*int, *float64, *string) are how Go says "maybe absent":
+// a nil pointer marshals to JSON null, while a pointer to 0 marshals to 0.
+// A plain int would force "missing" and "zero" to look the same, which would
+// hide "provider didn't report cached_tokens" behind "cache miss".
+// No field uses omitempty, so every key is always present in the line.
+type logRecord struct {
+	Ts               string   `json:"ts"`
+	SessionID        string   `json:"session_id"`
+	Turn             int      `json:"turn"`
+	LastRole         string   `json:"last_role"`
+	Model            string   `json:"model"`
+	Status           *int     `json:"status"` // nil when the upstream never answered
+	GenerationID     *string  `json:"generation_id"`
+	PromptTokens     *int     `json:"prompt_tokens"`
+	CachedTokens     *int     `json:"cached_tokens"`
+	CacheWriteTokens *int     `json:"cache_write_tokens"`
+	CompletionTokens *int     `json:"completion_tokens"`
+	Cost             *float64 `json:"cost"` // unit unresolved: see README "Request logging"
+	LatencyMs        int64    `json:"latency_ms"`
+}
+
+// The parts of an OpenRouter chat-completions response (or one SSE chunk) we read.
+type usageResponse struct {
+	ID    *string      `json:"id"`
+	Usage *usageObject `json:"usage"`
+}
+
+type usageObject struct {
+	PromptTokens        *int     `json:"prompt_tokens"`
+	CompletionTokens    *int     `json:"completion_tokens"`
+	Cost                *float64 `json:"cost"`
+	PromptTokensDetails *struct {
+		CachedTokens     *int `json:"cached_tokens"`
+		CacheWriteTokens *int `json:"cache_write_tokens"`
+	} `json:"prompt_tokens_details"`
+}
+
+// applyResponse fills the id and usage fields of rec from the captured upstream
+// body. Anything it cannot find stays nil (JSON null).
+func applyResponse(rec *logRecord, body []byte, contentType string) {
+	var found usageResponse
+	if strings.Contains(contentType, "text/event-stream") {
+		found = scanSSE(string(body))
+	} else if err := json.Unmarshal(body, &found); err != nil {
+		return // not JSON (e.g. an HTML error page): leave everything null
+	}
+	rec.GenerationID = found.ID
+	if u := found.Usage; u != nil {
+		rec.PromptTokens = u.PromptTokens
+		rec.CompletionTokens = u.CompletionTokens
+		rec.Cost = u.Cost
+		if d := u.PromptTokensDetails; d != nil {
+			rec.CachedTokens = d.CachedTokens
+			rec.CacheWriteTokens = d.CacheWriteTokens
+		}
+	}
+}
+
+// scanSSE walks an SSE stream ("data: {json}" lines, ending "data: [DONE]").
+// It keeps the first id seen and the LAST chunk that has a usage object, so it
+// does not depend on the usage chunk being final or having empty choices
+// (the OpenRouter docs don't say which chunk carries usage).
+func scanSSE(stream string) usageResponse {
+	var out usageResponse
+	for _, line := range strings.Split(stream, "\n") {
+		data, ok := strings.CutPrefix(strings.TrimSpace(line), "data:")
+		if !ok {
+			continue // comments (": OPENROUTER PROCESSING"), blank lines, event: lines
+		}
+		data = strings.TrimSpace(data)
+		if data == "" || data == "[DONE]" {
+			continue
+		}
+		var chunk usageResponse
+		if json.Unmarshal([]byte(data), &chunk) != nil {
+			continue
+		}
+		if out.ID == nil && chunk.ID != nil {
+			out.ID = chunk.ID
+		}
+		if chunk.Usage != nil {
+			out.Usage = chunk.Usage
+		}
+	}
+	return out
+}
+
+// requestLogger appends JSON Lines to a file. Handlers run in many goroutines,
+// so writes are serialized with a mutex and each line goes out in ONE Write call.
+type requestLogger struct {
+	mu   sync.Mutex
+	w    io.Writer
+	path string
+}
+
+func openRequestLog(path string) (*requestLogger, error) {
+	// O_APPEND: every write goes to the end, so restarts extend the file.
+	// 0600: only the owner can read it (it holds per-session usage data).
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	return &requestLogger{w: f, path: path}, nil
+}
+
+// write is safe to call on a nil *requestLogger (logging disabled).
+func (l *requestLogger) write(rec logRecord) {
+	if l == nil {
+		return
+	}
+	line, err := json.Marshal(rec)
+	if err != nil {
+		log.Printf("marshal request log: %v", err)
+		return
+	}
+	line = append(line, '\n')
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if _, err := l.w.Write(line); err != nil {
+		log.Printf("write request log: %v", err)
+	}
+}

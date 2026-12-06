@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/joho/godotenv"
 )
@@ -21,10 +22,12 @@ type proxy struct {
 	classify func(ctx context.Context, task string) (jevAnswer, error)
 	upstream string // OpenRouter chat completions URL
 	client   *http.Client
+	logger   *requestLogger // nil = no request log
 }
 
 func main() {
 	mode := flag.String("mode", "adaptive", "routing mode: sticky | adaptive")
+	logPath := flag.String("log", "requests.jsonl", "per-request usage log (JSON Lines, appended)")
 	flag.Parse()
 	if *mode != string(modeSticky) && *mode != string(modeAdaptive) {
 		log.Fatalf("unknown -mode %q", *mode)
@@ -33,6 +36,10 @@ func main() {
 		log.Fatal(err)
 	}
 
+	reqLog, err := openRequestLog(*logPath)
+	if err != nil {
+		log.Fatal(err)
+	}
 	jevKey := os.Getenv("jev_api_key")
 	p := &proxy{
 		mode:  routingMode(*mode),
@@ -43,9 +50,10 @@ func main() {
 		},
 		upstream: "https://openrouter.ai/api/v1/chat/completions",
 		client:   http.DefaultClient,
+		logger:   reqLog,
 	}
 	http.HandleFunc("/v1/chat/completions", p.handle)
-	log.Printf("routing mode: %s", p.mode)
+	log.Printf("routing mode: %s, request log: %s", p.mode, *logPath)
 	if err := http.ListenAndServe("127.0.0.1:9999", nil); err != nil {
 		log.Fatal(err)
 		os.Exit(1)
@@ -53,6 +61,7 @@ func main() {
 }
 
 func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
+	arrived := time.Now() // for the log's ts
 	// Accepting Pi's request
 	// 0. accept only POST req
 	if r.Method != http.MethodPost {
@@ -151,10 +160,20 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-OpenRouter-Metadata", "enabled") // optional for metadata
 
-	// 4. send
+	// 4. send. From here on the request counts as forwarded: exactly one log line.
+	rec := logRecord{
+		Ts:        arrived.UTC().Format(time.RFC3339Nano),
+		SessionID: sessionID,
+		Turn:      p.store.nextTurn(sessionID),
+		LastRole:  lastRole,
+		Model:     model,
+	}
+	start := time.Now()
 	resp, err := p.client.Do(req)
 	if err != nil {
 		log.Printf("upstream request: %v", err)
+		rec.LatencyMs = time.Since(start).Milliseconds()
+		p.logger.write(rec) // status stays null: upstream never answered
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
 	}
@@ -169,7 +188,17 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("X-Routed-Model", model) // for Pi to display chosen model
 	w.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(w, resp.Body); err != nil {
+	// io.TeeReader(r, &buf) returns a reader that writes every byte it reads
+	// into buf as well. io.Copy pulls from it and writes to Pi, so Pi gets each
+	// chunk as it arrives and we keep a copy; nothing is held back for logging.
+	var captured bytes.Buffer
+	if _, err := io.Copy(w, io.TeeReader(resp.Body, &captured)); err != nil {
 		log.Printf("copy upstream response: %v", err)
 	}
+	// Logged after the copy (also when it failed): whatever was captured is parsed.
+	rec.LatencyMs = time.Since(start).Milliseconds()
+	status := resp.StatusCode
+	rec.Status = &status
+	applyResponse(&rec, captured.Bytes(), resp.Header.Get("Content-Type"))
+	p.logger.write(rec)
 }

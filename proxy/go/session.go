@@ -15,10 +15,11 @@ const (
 type sessionStore struct {
 	mu     sync.RWMutex
 	models map[string]string
+	turns  map[string]int // sessionID -> requests forwarded so far
 }
 
 func newSessionStore() *sessionStore {
-	return &sessionStore{models: make(map[string]string)}
+	return &sessionStore{models: make(map[string]string), turns: make(map[string]int)}
 }
 
 func (s *sessionStore) get(id string) (string, bool) {
@@ -32,4 +33,13 @@ func (s *sessionStore) set(id, model string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.models[id] = model
+}
+
+// nextTurn returns this session's request counter, starting at 1.
+// It takes the write lock because it modifies the map.
+func (s *sessionStore) nextTurn(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.turns[id]++
+	return s.turns[id]
 }

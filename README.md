@@ -141,6 +141,47 @@ The `proxy` struct holds `classify` (JEV), `upstream` (the OpenRouter URL) and
 
 **Why:** the handler can be tested without API keys, network or cost.
 
+## 2026-12-06 — Request logging: one JSON line per forwarded request
+
+`-log requests.jsonl` (default, relative to the working directory, appended to).
+After the response has been fully relayed to Pi, the proxy writes one JSON Lines
+entry per request it forwarded to OpenRouter, also when OpenRouter answers with an
+error status or the copy to Pi fails. Requests rejected before OpenRouter (bad
+method, no session id, JEV failure...) are not logged.
+[`TestRequestLogOneLinePerRequest`, `TestRequestLogOnlyForwardedRequests`]
+
+Fields: `ts` (arrival, RFC3339), `session_id`, `turn` (per-session request counter
+from 1, in `sessionStore`) [`TestRequestLogTurnCounter`], `last_role`, `model`
+(the routed one), `status` (upstream HTTP status; null if OpenRouter was
+unreachable), `generation_id` (response `id`), `prompt_tokens`, `cached_tokens`,
+`cache_write_tokens`, `completion_tokens`, `cost`, `latency_ms` (upstream request
+sent -> last byte relayed to Pi). Every key is always present.
+
+**Null, not 0.** A field the response doesn't contain is `null`; a reported `0`
+stays `0`. [`TestRequestLogMissingIsNullNotZero`]
+**Why:** OpenRouter's docs don't say whether a cache miss returns
+`cached_tokens: 0` or omits it, and `cache_write_tokens` exists only for models with
+explicit caching. Defaulting to 0 would make "provider didn't report it" look like
+"cache miss" in the thesis data.
+
+**Streaming.** The relay copies to Pi and to a capture buffer at the same time
+(`io.TeeReader`), so nothing is held back for logging. After the copy the proxy
+scans the `data:` lines and takes `id` from the first chunk and `usage` from the
+**last chunk that has a usage object**. It doesn't assume that chunk is final or has
+empty `choices`: the docs don't say. Non-streaming JSON is read the same way. No
+usage found -> the line is still written, with nulls.
+
+**`cost` unit is unresolved.** The usage-accounting page calls it "credits"; the
+generation API schema says USD. The field is named `cost` and stored as received.
+Don't sum or compare it with other money until one real response and the credits
+dashboard confirm the unit.
+
+**No secrets.** Headers are never logged; neither the log file nor the proxy's own
+log output may contain the API key or JEV key. [`TestRequestLogNoSecrets`]
+
+**Known limits:** `requests.jsonl` is gitignored. Field paths and the position of the
+usage chunk are from the docs, not yet confirmed against a real response.
+
 ## Next — Cost accounting per session and per task (from `ideas.md`)
 
 **Goal:** sum cost, tokens and models used per session and per task, for both
