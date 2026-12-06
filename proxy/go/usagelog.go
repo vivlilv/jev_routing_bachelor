@@ -30,6 +30,29 @@ type logRecord struct {
 	CompletionTokens *int     `json:"completion_tokens"`
 	Cost             *float64 `json:"cost"` // unit unresolved: see README "Request logging"
 	LatencyMs        int64    `json:"latency_ms"`
+
+	// Routing decision. The jev_* fields are null when JEV was not called.
+	JevState           *string  `json:"jev_state"` // first 500 characters of what JEV saw
+	JevStateFullLength *int     `json:"jev_state_full_length"`
+	JevChoice          *string  `json:"jev_choice"`
+	JevConfidence      *float64 `json:"jev_confidence"`
+	JevLatencyMs       *int64   `json:"jev_latency_ms"`
+	Rule               string   `json:"rule"`
+	Switched           bool     `json:"switched"`
+	TurnsSinceSwitch   *int     `json:"turns_since_switch"`
+}
+
+const jevStateMaxChars = 500
+
+// truncateChars returns the first max characters of s and s's full length in
+// characters. Go strings are bytes; converting to []rune gives one element per
+// character, so cutting there can't split a multi-byte UTF-8 character.
+func truncateChars(s string, max int) (string, int) {
+	r := []rune(s)
+	if len(r) <= max {
+		return s, len(r)
+	}
+	return string(r[:max]), len(r)
 }
 
 // The parts of an OpenRouter chat-completions response (or one SSE chunk) we read.

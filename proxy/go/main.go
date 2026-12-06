@@ -60,6 +60,16 @@ func main() {
 	}
 }
 
+// jevLog carries what JEV said from the routing step to the log line.
+// All nil means JEV was not called.
+type jevLog struct {
+	state   *string
+	fullLen *int
+	choice  *string
+	conf    *float64
+	ms      *int64
+}
+
 func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	arrived := time.Now() // for the log's ts
 	// Accepting Pi's request
@@ -107,6 +117,8 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 
 	lastRole := messages[len(messages)-1].Role
 	model, known := p.store.get(sessionID)
+	var rule string
+	var jev jevLog // stays zero (all nil) when JEV is not called
 
 	if !known || (p.mode == modeAdaptive && lastRole == "user") {
 		task := lastUserTask(messages)
@@ -114,17 +126,26 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "no user message found", http.StatusBadRequest)
 			return
 		}
+		jevStart := time.Now()
 		answer, err := p.classify(r.Context(), task)
+		jevMs := time.Since(jevStart).Milliseconds()
 		if err != nil {
 			log.Printf("Jev classification failed: %v", err)
 			http.Error(w, "classification failed", http.StatusBadGateway)
 			return
 		}
-		model = selectModel(answer)
+		model, rule = selectModelRule(answer)
+		state, full := truncateChars(task, jevStateMaxChars)
+		jev = jevLog{state: &state, fullLen: &full, choice: &answer.Choice, conf: &answer.Confidence, ms: &jevMs}
 		p.store.set(sessionID, model)
 		log.Printf("session=%s mode=%s CLASSIFY tier=%q conf=%.2f -> %s",
 			sessionID, p.mode, answer.Choice, answer.Confidence, model)
 	} else {
+		if lastRole == "user" {
+			rule = ruleReuseSticky // only reachable in sticky mode
+		} else {
+			rule = ruleReuseOnToolCall
+		}
 		log.Printf("session=%s mode=%s REUSE role=%s -> %s", sessionID, p.mode, lastRole, model)
 	}
 
@@ -168,6 +189,10 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 		LastRole:  lastRole,
 		Model:     model,
 	}
+	rec.JevState, rec.JevStateFullLength, rec.JevChoice = jev.state, jev.fullLen, jev.choice
+	rec.JevConfidence, rec.JevLatencyMs = jev.conf, jev.ms
+	rec.Rule = rule
+	rec.Switched, rec.TurnsSinceSwitch = p.store.recordForward(sessionID, model)
 	start := time.Now()
 	resp, err := p.client.Do(req)
 	if err != nil {

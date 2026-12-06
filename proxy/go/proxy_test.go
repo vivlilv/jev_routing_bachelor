@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // ---------- fakes ----------
@@ -508,7 +509,9 @@ func logLines(t *testing.T, p *proxy) []map[string]any {
 }
 
 var logKeys = []string{"ts", "session_id", "turn", "last_role", "model", "status", "generation_id",
-	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms"}
+	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms",
+	"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms",
+	"rule", "switched", "turns_since_switch"}
 
 func wantKeys(t *testing.T, line map[string]any) {
 	t.Helper()
@@ -705,5 +708,133 @@ func TestRequestLogNoSecrets(t *testing.T) {
 		if strings.Contains(out.String(), secret) {
 			t.Errorf("%q found in proxy log output", secret)
 		}
+	}
+}
+
+// ---------- routing decisions in the log ----------
+
+var jevKeys = []string{"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms"}
+
+// wantJevNull asserts every jev_* key is PRESENT and null.
+func wantJevNull(t *testing.T, l map[string]any) {
+	t.Helper()
+	for _, k := range jevKeys {
+		if v, ok := l[k]; !ok || v != nil {
+			t.Errorf("%s = %v (present=%v), want null", k, v, ok)
+		}
+	}
+}
+
+// userMsg builds a one-message conversation with the given user text.
+func userMsg(t *testing.T, text string) string {
+	t.Helper()
+	b, err := json.Marshal(text)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return `[{"role":"user","content":` + string(b) + `}]`
+}
+
+func TestLogRuleAdaptiveTierThenToolCall(t *testing.T) {
+	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	send(t, p, "s1", bodyWith(msgsFirst))
+	send(t, p, "s1", bodyWith(msgsToolTurn))
+	lines := logLines(t, p)
+
+	l := lines[0]
+	if l["rule"] != "tier" || l["jev_state"] != "fix typo" || l["jev_state_full_length"] != float64(8) ||
+		l["jev_choice"] != "easy" || l["jev_confidence"] != 0.99 {
+		t.Errorf("tier line wrong: %v", l)
+	}
+	if ms, ok := l["jev_latency_ms"].(float64); !ok || ms < 0 {
+		t.Errorf("jev_latency_ms = %v", l["jev_latency_ms"])
+	}
+	if lines[1]["rule"] != "reuse_on_tool_call" {
+		t.Errorf("rule = %v", lines[1]["rule"])
+	}
+	wantJevNull(t, lines[1])
+}
+
+func TestLogRuleStickyReuse(t *testing.T) {
+	p, _, _ := newTestProxy(t, modeSticky, ansEasy, ansComplex)
+	send(t, p, "s1", bodyWith(msgsFirst))
+	send(t, p, "s1", bodyWith(msgsFollowUp)) // new user message, but sticky
+	l := logLines(t, p)[1]
+	if l["rule"] != "reuse_sticky" {
+		t.Errorf("rule = %v", l["rule"])
+	}
+	wantJevNull(t, l)
+}
+
+func TestLogRuleFallbacks(t *testing.T) {
+	cases := []struct {
+		name, rule string
+		answer     jevAnswer
+	}{
+		{"low confidence", "low_confidence_fallback", jevAnswer{"complex", 0.50}},
+		{"unknown tier", "unknown_tier", jevAnswer{"galaxy-brain", 0.99}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p, _, up := newTestProxy(t, modeSticky, tc.answer)
+			send(t, p, "s1", bodyWith(msgsFirst))
+			l := logLines(t, p)[0]
+			if l["rule"] != tc.rule || l["model"] != defaultModel || up.models()[0] != defaultModel {
+				t.Errorf("rule=%v model=%v upstream=%v", l["rule"], l["model"], up.models())
+			}
+			if l["jev_choice"] != tc.answer.Choice {
+				t.Errorf("jev_choice = %v", l["jev_choice"])
+			}
+		})
+	}
+}
+
+func TestLogJevStateTruncation(t *testing.T) {
+	long := strings.Repeat("ž😀", 300) // 600 characters, 1500 bytes
+	short := "žluťoučký kůň"          // 13 characters
+	for _, tc := range []struct {
+		text     string
+		wantRune int
+		wantFull float64
+	}{{long, 500, 600}, {short, 13, 13}} {
+		p, jev, _ := newTestProxy(t, modeAdaptive, ansEasy)
+		send(t, p, "s1", bodyWith(userMsg(t, tc.text)))
+		l := logLines(t, p)[0]
+		got := l["jev_state"].(string)
+		if !utf8.ValidString(got) || utf8.RuneCountInString(got) != tc.wantRune {
+			t.Errorf("jev_state: valid=%v runes=%d, want %d", utf8.ValidString(got), utf8.RuneCountInString(got), tc.wantRune)
+		}
+		if l["jev_state_full_length"] != tc.wantFull {
+			t.Errorf("full_length = %v, want %v", l["jev_state_full_length"], tc.wantFull)
+		}
+		if !strings.HasPrefix(tc.text, got) {
+			t.Errorf("jev_state is not a prefix of the sent state")
+		}
+		// the state JEV received is complete; only the log is truncated
+		if jev.tasks[0] != tc.text {
+			t.Errorf("JEV got a modified state")
+		}
+	}
+}
+
+func TestLogSwitchTracking(t *testing.T) {
+	// adaptive + user turns: each request is classified, so answers pick the model
+	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy, ansEasy, ansComplex, ansComplex, ansEasy)
+	for i := 0; i < 5; i++ {
+		send(t, p, "A", bodyWith(msgsFollowUp))
+	}
+	wantSwitched := []bool{false, false, true, false, true}
+	wantSince := []any{nil, float64(1), float64(0), float64(1), float64(0)}
+	lines := logLines(t, p)
+	for i, l := range lines {
+		if l["switched"] != wantSwitched[i] || l["turns_since_switch"] != wantSince[i] {
+			t.Errorf("request %d: switched=%v since=%v, want %v/%v", i, l["switched"], l["turns_since_switch"], wantSwitched[i], wantSince[i])
+		}
+	}
+	// a new session starts over (the fake JEV repeats its last answer: easy)
+	send(t, p, "B", bodyWith(msgsFirst))
+	last := logLines(t, p)[5]
+	if last["switched"] != false || last["turns_since_switch"] != nil {
+		t.Errorf("new session: %v", last)
 	}
 }

@@ -92,14 +92,30 @@ func classifyTask(ctx context.Context, apiKey, task string) (jevAnswer, error) {
 	return answer, nil
 }
 
-func selectModel(answer jevAnswer) string {
-	if answer.Confidence < confidenceThreshold {
-		return defaultModel
-	}
+// Why a model was picked; written to the request log's "rule" field.
+const (
+	ruleTier            = "tier"
+	ruleLowConfidence   = "low_confidence_fallback"
+	ruleUnknownTier     = "unknown_tier"
+	ruleReuseOnToolCall = "reuse_on_tool_call"
+	ruleReuseSticky     = "reuse_sticky"
+)
 
+// selectModel picks the model for a JEV answer.
+func selectModel(answer jevAnswer) string {
+	model, _ := selectModelRule(answer)
+	return model
+}
+
+// selectModelRule is selectModel plus the reason. A Go function can return
+// several values; callers that don't need one assign it to _ (as above).
+func selectModelRule(answer jevAnswer) (model, rule string) {
+	if answer.Confidence < confidenceThreshold {
+		return defaultModel, ruleLowConfidence
+	}
 	model, ok := modelByTier[answer.Choice]
 	if !ok {
-		return defaultModel // unknown tier also falls back
+		return defaultModel, ruleUnknownTier // unknown tier also falls back
 	}
-	return model
+	return model, ruleTier
 }

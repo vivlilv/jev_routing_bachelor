@@ -182,6 +182,41 @@ log output may contain the API key or JEV key. [`TestRequestLogNoSecrets`]
 **Known limits:** `requests.jsonl` is gitignored. Field paths and the position of the
 usage chunk are from the docs, not yet confirmed against a real response.
 
+## 2026-12-06 — Routing decisions in the request log
+
+Logging only: the same model is picked as before. Each line of `requests.jsonl`
+also records why. New fields (all keys always present):
+
+- `jev_state`: the exact text sent to JEV, first 500 **characters** (not bytes, so a
+  UTF-8 character is never cut). `jev_state_full_length`: its length in characters
+  before truncation. [`TestLogJevStateTruncation`]
+- `jev_choice`, `jev_confidence`, `jev_latency_ms` (wall time of the classify call).
+- `rule`, always set, one of:
+  - `tier`: JEV called, confidence >= threshold, known tier -> that tier's model
+  - `low_confidence_fallback`: JEV called, confidence < threshold -> `defaultModel`
+  - `unknown_tier`: JEV called, confident, but the choice isn't a known tier -> `defaultModel`
+    [`TestLogRuleFallbacks`]
+  - `reuse_on_tool_call`: JEV not called, last message isn't from the user, session has a model
+  - `reuse_sticky`: JEV not called, sticky mode, last message is from the user, session has a model
+    [`TestLogRuleAdaptiveTierThenToolCall`, `TestLogRuleStickyReuse`]
+- `switched`: this request's model differs from the previous *forwarded* request's
+  model in the same session (not from JEV's output). `turns_since_switch`: null on
+  the session's first request, 0 on a request that switched, +1 on each request
+  after. A session that never switches counts from its first request (null, 1, 2...).
+  [`TestLogSwitchTracking`]
+
+**Null when not called.** All five `jev_*` fields are `null` when JEV wasn't
+called (the two `reuse_*` rules), never 0 or "".
+**Why:** so "JEV said 0" and "JEV wasn't asked" can't be confused when analysing.
+
+The selector is `selectModelRule` (`selectModel` wraps it, unchanged for callers),
+so the existing routing tests prove no behaviour change.
+
+**Known gap:** a JEV failure returns 502 before forwarding, so it is not logged
+(and neither is any other rejected request). Failure rates need a separate record.
+**Privacy:** `jev_state` is the user's own prompt text. The log is local and
+gitignored; don't share it unredacted.
+
 ## Next — Cost accounting per session and per task (from `ideas.md`)
 
 **Goal:** sum cost, tokens and models used per session and per task, for both
