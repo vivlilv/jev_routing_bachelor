@@ -217,6 +217,30 @@ so the existing routing tests prove no behaviour change.
 **Privacy:** `jev_state` is the user's own prompt text. The log is local and
 gitignored; don't share it unredacted.
 
+## 2026-12-07 — Conversation context in the request log
+
+Logging only: what JEV receives and which model is picked are unchanged.
+[`TestContextLoggingDoesNotChangeRouting`] Three fields, computed on every
+forwarded request, reuse and tool turns included:
+
+- `task_goal`: the first user message of the session, first 500 characters.
+- `user_message`: the latest user message, first 1000 characters.
+- `last_response`: the last assistant text **before** that user message. Over 400
+  characters it keeps the first 200 + ` … ` + last 200 and drops the middle.
+  [`TestLogLastResponseHeadAndTail`] Assistant messages that only call tools have
+  no text and are skipped. [`TestLogContextSelection`]
+
+Limits count characters, not bytes, so a UTF-8 character is never cut.
+[`TestLogContextCyrillicTruncation`]
+
+**Null, never "".** No such message, or only whitespace in it, gives `null`. All
+three keys are on every line. [`TestLogContextKeysAlwaysPresent`]
+
+**Known limit:** `task_goal` is read from the history Pi sends, so after Pi
+compacts a session it may be a summary instead of what the user typed.
+**Privacy:** the log now holds more prompt and response text. It stays local and
+gitignored; don't share it unredacted.
+
 ## Next — Cost accounting per session and per task (from `ideas.md`)
 
 **Goal:** sum cost, tokens and models used per session and per task, for both

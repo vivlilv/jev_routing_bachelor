@@ -40,6 +40,11 @@ type logRecord struct {
 	Rule               string   `json:"rule"`
 	Switched           bool     `json:"switched"`
 	TurnsSinceSwitch   *int     `json:"turns_since_switch"`
+
+	// Conversation context, set on every line; null when there is no text.
+	TaskGoal     *string `json:"task_goal"`     // first user message of the session
+	UserMessage  *string `json:"user_message"`  // latest user message
+	LastResponse *string `json:"last_response"` // assistant text before it, head and tail
 }
 
 const jevStateMaxChars = 500

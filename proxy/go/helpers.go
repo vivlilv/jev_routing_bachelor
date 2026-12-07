@@ -43,3 +43,74 @@ func lastUserTask(messages []chatMessage) string {
 	}
 	return ""
 }
+
+const (
+	taskGoalMaxChars    = 500
+	userMessageMaxChars = 1000
+	responseEdgeChars   = 200 // kept from each end of a long response
+)
+
+// messageText returns a message's text, or "" when it has none: content null or
+// missing, unreadable, empty or only whitespace.
+func messageText(m chatMessage) string {
+	text, err := contentToText(m.Content) // JSON null gives "" with no error
+	if err != nil || strings.TrimSpace(text) == "" {
+		return ""
+	}
+	return text
+}
+
+// conversationContext picks the three context fields of the request log. It only
+// reads messages; routing doesn't use it. Each result is nil when there is no text.
+// (Naming the results in the signature lets a bare "return" send them, all nil
+// unless assigned.)
+func conversationContext(messages []chatMessage) (taskGoal, userMessage, lastResponse *string) {
+	first, latest := -1, -1 // positions of the first and latest user message
+	for i, m := range messages {
+		if m.Role != "user" {
+			continue
+		}
+		if first == -1 {
+			first = i
+		}
+		latest = i
+	}
+	if latest == -1 {
+		return
+	}
+
+	goal, _ := truncateChars(messageText(messages[first]), taskGoalMaxChars)
+	current, _ := truncateChars(messageText(messages[latest]), userMessageMaxChars)
+	taskGoal, userMessage = optional(goal), optional(current)
+
+	// walk back from the latest user message to an assistant message with text
+	for i := latest - 1; i >= 0; i-- {
+		if messages[i].Role != "assistant" {
+			continue
+		}
+		if text := messageText(messages[i]); text != "" {
+			short := headAndTail(text, responseEdgeChars)
+			lastResponse = &short
+			break
+		}
+	}
+	return
+}
+
+// optional turns "" into nil, so the log writes null instead of "".
+func optional(s string) *string {
+	if s == "" {
+		return nil
+	}
+	return &s
+}
+
+// headAndTail keeps the first and last n characters and drops the middle.
+// []rune has one element per character, so no UTF-8 character is cut in half.
+func headAndTail(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= 2*n {
+		return s
+	}
+	return string(r[:n]) + " … " + string(r[len(r)-n:])
+}

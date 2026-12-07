@@ -192,6 +192,7 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	rec.JevState, rec.JevStateFullLength, rec.JevChoice = jev.state, jev.fullLen, jev.choice
 	rec.JevConfidence, rec.JevLatencyMs = jev.conf, jev.ms
 	rec.Rule = rule
+	rec.TaskGoal, rec.UserMessage, rec.LastResponse = conversationContext(messages)
 	rec.Switched, rec.TurnsSinceSwitch = p.store.recordForward(sessionID, model)
 	start := time.Now()
 	resp, err := p.client.Do(req)

@@ -511,7 +511,8 @@ func logLines(t *testing.T, p *proxy) []map[string]any {
 var logKeys = []string{"ts", "session_id", "turn", "last_role", "model", "status", "generation_id",
 	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms",
 	"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms",
-	"rule", "switched", "turns_since_switch"}
+	"rule", "switched", "turns_since_switch",
+	"task_goal", "user_message", "last_response"}
 
 func wantKeys(t *testing.T, line map[string]any) {
 	t.Helper()
@@ -836,5 +837,252 @@ func TestLogSwitchTracking(t *testing.T) {
 	last := logLines(t, p)[5]
 	if last["switched"] != false || last["turns_since_switch"] != nil {
 		t.Errorf("new session: %v", last)
+	}
+}
+
+// ---------- conversation context in the log ----------
+
+// msg is one chat message; map[string]any lets content be a string, nil or parts.
+type msg = map[string]any
+
+// conv turns messages into the JSON array that bodyWith expects.
+// "...msg" is a variadic parameter: pass any number of messages.
+func conv(t *testing.T, msgs ...msg) string {
+	t.Helper()
+	b, err := json.Marshal(msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func user(content any) msg      { return msg{"role": "user", "content": content} }
+func assistant(content any) msg { return msg{"role": "assistant", "content": content} }
+func toolResult() msg           { return msg{"role": "tool", "tool_call_id": "c1", "content": "tool output"} }
+
+// toolCall is an assistant message that calls a tool (content is nil or "").
+func toolCall(content any) msg {
+	return msg{"role": "assistant", "content": content, "tool_calls": []any{
+		msg{"id": "c1", "type": "function", "function": msg{"name": "read", "arguments": "{}"}},
+	}}
+}
+
+func textParts(texts ...string) []any {
+	var parts []any
+	for _, s := range texts {
+		parts = append(parts, msg{"type": "text", "text": s})
+	}
+	return parts
+}
+
+// wantField asserts the key is PRESENT and equals want (nil = JSON null).
+// The presence check matters: a missing key also reads as nil from a map.
+func wantField(t *testing.T, line map[string]any, key string, want any) {
+	t.Helper()
+	got, ok := line[key]
+	if !ok {
+		t.Errorf("%s: key missing", key)
+		return
+	}
+	if got != want {
+		t.Errorf("%s = %#v, want %#v", key, got, want)
+	}
+}
+
+// logContext forwards one conversation and returns its log line.
+func logContext(t *testing.T, messages string) map[string]any {
+	t.Helper()
+	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	if rec := send(t, p, "s1", bodyWith(messages)); rec.Code != http.StatusOK {
+		t.Fatalf("status %d, body %q", rec.Code, rec.Body)
+	}
+	return logLines(t, p)[0]
+}
+
+// a, b, d: which messages the three fields are taken from.
+func TestLogContextSelection(t *testing.T) {
+	system := msg{"role": "system", "content": "You are Pi"}
+	cases := []struct {
+		name                   string
+		messages               []msg
+		goal, latest, response any // nil = JSON null
+	}{
+		{
+			name:     "first message of a session",
+			messages: []msg{system, user("fix typo")},
+			goal:     "fix typo", latest: "fix typo", response: nil,
+		},
+		{
+			name: "third user message",
+			messages: []msg{system, user("one"), assistant("done one"),
+				user("two"), assistant("done two"), user("three")},
+			goal: "one", latest: "three", response: "done two",
+		},
+		{
+			name: "tool turn: ignores assistant text after the latest user message",
+			messages: []msg{user("one"), assistant("done one"), user("two"),
+				assistant("let me look"), toolCall(nil), toolResult()},
+			goal: "one", latest: "two", response: "done one",
+		},
+		{
+			name: "content null with tool_calls is skipped",
+			messages: []msg{user("one"), assistant("earlier text"), toolCall(nil),
+				toolResult(), user("two")},
+			goal: "one", latest: "two", response: "earlier text",
+		},
+		{
+			name: "content empty string with tool_calls is skipped",
+			messages: []msg{user("one"), assistant("earlier text"), toolCall(""),
+				toolResult(), user("two")},
+			goal: "one", latest: "two", response: "earlier text",
+		},
+		{
+			name:     "only a null tool call before the user message",
+			messages: []msg{user("one"), toolCall(nil), toolResult(), user("two")},
+			goal:     "one", latest: "two", response: nil,
+		},
+		{
+			name:     "only an empty tool call before the user message",
+			messages: []msg{user("one"), toolCall(""), toolResult(), user("two")},
+			goal:     "one", latest: "two", response: nil,
+		},
+		{
+			name: "whitespace-only and empty parts count as empty",
+			messages: []msg{user("one"), assistant("real text"), assistant(" \n\t "),
+				assistant(textParts("", "  ")), user("two")},
+			goal: "one", latest: "two", response: "real text",
+		},
+		{
+			name: "text part arrays",
+			messages: []msg{user(textParts("go", "al")), assistant(textParts("an", "swer")),
+				user(textParts("ne", "xt"))},
+			goal: "goal", latest: "next", response: "answer",
+		},
+		{
+			name:     "whitespace-only user message is null",
+			messages: []msg{user("  \n ")},
+			goal:     nil, latest: nil, response: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := logContext(t, conv(t, tc.messages...))
+			wantField(t, l, "task_goal", tc.goal)
+			wantField(t, l, "user_message", tc.latest)
+			wantField(t, l, "last_response", tc.response)
+		})
+	}
+}
+
+// c: head and tail of a long response survive, the middle is dropped.
+func TestLogLastResponseHeadAndTail(t *testing.T) {
+	// non-uniform patterns, so an off-by-one cut is visible
+	head := strings.Repeat("abcdefghij", 20) // 200
+	tail := strings.Repeat("0123456789", 20) // 200
+	exactly400 := head + tail
+	cases := []struct{ name, response, want string }{
+		{"1000 chars", head + strings.Repeat("M", 600) + tail, head + " … " + tail},
+		{"401 chars", head + "M" + tail, head + " … " + tail},
+		{"exactly 400 is kept whole", exactly400, exactly400},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			l := logContext(t, conv(t, user("one"), assistant(tc.response), user("two")))
+			wantField(t, l, "last_response", tc.want)
+		})
+	}
+}
+
+// e: limits count characters, not bytes. Cyrillic letters are 2 bytes each.
+func TestLogContextCyrillicTruncation(t *testing.T) {
+	const ten = "абвгдежзий"           // 10 characters, 20 bytes
+	goal := strings.Repeat(ten, 60)    // 600
+	latest := strings.Repeat(ten, 120) // 1200
+	head := strings.Repeat(ten, 20)    // 200
+	tail := strings.Repeat("клмнопрсту", 20)
+	response := head + strings.Repeat("я", 600) + tail
+
+	l := logContext(t, conv(t, user(goal), assistant(response), user(latest)))
+
+	want := map[string]struct {
+		text  string
+		runes int
+	}{
+		"task_goal":     {strings.Repeat(ten, 50), 500},
+		"user_message":  {strings.Repeat(ten, 100), 1000},
+		"last_response": {head + " … " + tail, 403},
+	}
+	for key, w := range want {
+		wantField(t, l, key, w.text)
+		// "got, _ :=" a failed type assertion gives "" instead of panicking
+		got, _ := l[key].(string)
+		// json.Marshal turns a half-cut character into U+FFFD, so check for that too
+		if !utf8.ValidString(got) || strings.ContainsRune(got, utf8.RuneError) {
+			t.Errorf("%s has a broken character", key)
+		}
+		if n := utf8.RuneCountInString(got); n != w.runes {
+			t.Errorf("%s has %d characters, want %d", key, n, w.runes)
+		}
+	}
+}
+
+// f: logging must not change routing or what JEV is sent.
+func TestContextLoggingDoesNotChangeRouting(t *testing.T) {
+	type want struct{ model, rule string }
+	cases := []struct {
+		mode      routingMode
+		want      []want
+		wantTasks []string
+	}{
+		{modeAdaptive, []want{
+			{modelByTier["easy"], "tier"},
+			{modelByTier["easy"], "reuse_on_tool_call"},
+			{modelByTier["complex"], "tier"},
+		}, []string{"fix typo", "rewrite everything"}},
+		{modeSticky, []want{
+			{modelByTier["easy"], "tier"},
+			{modelByTier["easy"], "reuse_on_tool_call"},
+			{modelByTier["easy"], "reuse_sticky"},
+		}, []string{"fix typo"}},
+	}
+	for _, tc := range cases {
+		t.Run(string(tc.mode), func(t *testing.T) {
+			p, jev, up := newTestProxy(t, tc.mode, ansEasy, ansComplex)
+			for _, m := range []string{msgsFirst, msgsToolTurn, msgsFollowUp} {
+				send(t, p, "s1", bodyWith(m))
+			}
+			lines, models := logLines(t, p), up.models()
+			for i, w := range tc.want {
+				if models[i] != w.model || lines[i]["rule"] != w.rule {
+					t.Errorf("request %d: model=%q rule=%v, want %q/%q", i, models[i], lines[i]["rule"], w.model, w.rule)
+				}
+			}
+			if !reflect.DeepEqual(jev.tasks, tc.wantTasks) {
+				t.Errorf("JEV tasks = %q, want %q", jev.tasks, tc.wantTasks)
+			}
+		})
+	}
+}
+
+// g: the keys are there on every line (reuse turns too), null when absent.
+func TestLogContextKeysAlwaysPresent(t *testing.T) {
+	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	send(t, p, "s1", bodyWith(msgsFirst))
+	send(t, p, "s1", bodyWith(msgsToolTurn))
+	// a known session may send a history with no user message at all
+	send(t, p, "s1", bodyWith(conv(t, toolCall(nil), toolResult())))
+
+	lines := logLines(t, p)
+	if len(lines) != 3 {
+		t.Fatalf("got %d lines, want 3", len(lines))
+	}
+	for _, l := range lines {
+		wantKeys(t, l)
+	}
+	wantField(t, lines[1], "task_goal", "fix typo")
+	wantField(t, lines[1], "user_message", "fix typo")
+	wantField(t, lines[1], "last_response", nil)
+	for _, key := range []string{"task_goal", "user_message", "last_response"} {
+		wantField(t, lines[2], key, nil)
 	}
 }
