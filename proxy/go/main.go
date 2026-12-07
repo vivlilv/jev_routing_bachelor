@@ -22,12 +22,14 @@ type proxy struct {
 	classify func(ctx context.Context, task string) (jevAnswer, error)
 	upstream string // OpenRouter chat completions URL
 	client   *http.Client
-	logger   *requestLogger // nil = no request log
+	logger   *requestLogger   // nil = no request log
+	recorder *requestRecorder // nil = don't save request bodies
 }
 
 func main() {
 	mode := flag.String("mode", "adaptive", "routing mode: sticky | adaptive")
 	logPath := flag.String("log", "requests.jsonl", "per-request usage log (JSON Lines, appended)")
+	recordDir := flag.String("record", "", "also save each forwarded request body under this folder (off when empty)")
 	flag.Parse()
 	if *mode != string(modeSticky) && *mode != string(modeAdaptive) {
 		log.Fatalf("unknown -mode %q", *mode)
@@ -51,6 +53,10 @@ func main() {
 		upstream: "https://openrouter.ai/api/v1/chat/completions",
 		client:   http.DefaultClient,
 		logger:   reqLog,
+	}
+	if *recordDir != "" {
+		p.recorder = &requestRecorder{dir: *recordDir}
+		log.Printf("recording request bodies (they contain your prompts) to %s", *recordDir)
 	}
 	http.HandleFunc("/v1/chat/completions", p.handle)
 	log.Printf("routing mode: %s, request log: %s", p.mode, *logPath)
@@ -84,6 +90,7 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "could not read request body", http.StatusBadRequest)
 		return
 	}
+	inbound := body // what Pi sent; body is reassigned below when "model" is rewritten
 	// 1. parse just enough of the body: we need "messages" to decide, and payload to rewrite "model"
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(body, &payload); err != nil || payload == nil {
@@ -199,7 +206,7 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		log.Printf("upstream request: %v", err)
 		rec.LatencyMs = time.Since(start).Milliseconds()
-		p.logger.write(rec) // status stays null: upstream never answered
+		p.finish(rec, inbound) // status stays null: upstream never answered
 		http.Error(w, "upstream request failed", http.StatusBadGateway)
 		return
 	}
@@ -226,5 +233,11 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	status := resp.StatusCode
 	rec.Status = &status
 	applyResponse(&rec, captured.Bytes(), resp.Header.Get("Content-Type"))
+	p.finish(rec, inbound)
+}
+
+// finish writes the log line and then, if recording, the request body.
+func (p *proxy) finish(rec logRecord, inbound []byte) {
 	p.logger.write(rec)
+	p.recorder.save(rec.SessionID, rec.Turn, inbound)
 }
