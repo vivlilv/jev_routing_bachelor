@@ -26,8 +26,18 @@ func contentToText(content json.RawMessage) (string, error) {
 }
 
 type chatMessage struct {
-	Role    string          `json:"role"`
-	Content json.RawMessage `json:"content"`
+	Role       string          `json:"role"`
+	Content    json.RawMessage `json:"content"`
+	ToolCalls  []toolCallRef   `json:"tool_calls"`   // on assistant messages
+	ToolCallID string          `json:"tool_call_id"` // on tool results
+}
+
+// toolCallRef is the part of an assistant's tool call that we read.
+type toolCallRef struct {
+	ID       string `json:"id"`
+	Function struct {
+		Name string `json:"name"`
+	} `json:"function"`
 }
 
 // lastUserTask returns the text of the newest user message, or "" if there is none.

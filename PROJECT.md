@@ -222,6 +222,24 @@ times in a row" from 7 Dec); the out-of-scope list; reasoning effort (not the ma
 `session_id` passthrough (AI suggestion I accept, to keep the cache warm). The benchmark plan
 was suggested to me; I mainly agree and may adjust it.
 
+### 2026-12-08 (build): choices made before coding v1
+
+- **Tool-error text matches Pi's source, not the brief's wording.** `edit` also matches
+  `Could not find edits[N] in` (a call with several edits); `read` counts only when the output
+  *starts with* `ENOENT:`. Bash timeouts and other edit failures (missing file, text found
+  twice) do not count. `#user-believed-AI`: I agreed because I don't really know.
+- **First request: treated as already on Terra**, so `think` needs the up bar, `follow` the down
+  bar, and `build` stays.
+- **Sticky mode uses the same first-request rule** (unsure or failed JEV gives Terra), so the two
+  modes differ only in when they ask.
+- **The log keeps the whole dossier** in `jev_state`, not the first 500 characters.
+- **The new design replaces adaptive mode.** The "JEV, current" benchmark arm, if needed, runs
+  from commit `d83f0eb` (old labels and models).
+- Smaller: with `-lease 8` the 8th tool round after a JEV call asks again; a JEV failure on the
+  first request stores Terra and JEV is tried again at the next trigger; `effort_intent` stays
+  until the tier changes; each user message in the dossier keeps its first 600 characters, and
+  the error tail is also capped at 4,000 characters.
+
 ### Earlier decisions
 
 See `proxy/go/README.md`: sticky and adaptive modes, one model per task through the tool loop,
@@ -238,8 +256,9 @@ Branch `dev`:
 - `ee6d801` task goal, user message and last response in the log
 - `d83f0eb` request recording for benchmark replay; scenarios in `bench/scenarios/`
 - `ab0cf72` design session written down; `capture.go` deleted
-- JEV routing v1, milestone 1: `follow` / `build` / `think` question, Luna / Terra / Sol tier map,
+- `4dcc8c3` JEV routing v1, milestone 1: `follow` / `build` / `think` question, Luna / Terra / Sol tier map,
   JEV probabilities in the log (`jev_probabilities`)
+- JEV routing v1, milestone 2: tool-error detector (`proxy/go/toolerror.go`), strings from Pi 1.8.0
 
 Elsewhere:
 
