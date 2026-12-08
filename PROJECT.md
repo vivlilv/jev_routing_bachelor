@@ -262,7 +262,7 @@ Branch `dev`:
 - `94f6a1f` JEV routing v1, milestone 2: tool-error detector (`proxy/go/toolerror.go`), strings from Pi 1.8.0
 - `7b9e11d` JEV routing v1, milestone 3: rule table (`proxy/go/rules.go`), up bar 0.6 / down bar 0.8
   (placeholders), a JEV failure forwards instead of returning 502, `effort_intent` in the log
-- JEV routing v1, milestone 4: triggers (first request, user message, tool error, lease via
+- `3224219` JEV routing v1, milestone 4: triggers (first request, user message, tool error, lease via
   `-lease`, default 8), the dossier (`proxy/go/dossier.go`), `trigger` in the log, `jev_state`
   holds the whole dossier. The last tool names are read from each request, not stored.
 
