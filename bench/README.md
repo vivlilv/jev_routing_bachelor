@@ -1,0 +1,116 @@
+# JEV routing benchmark
+
+Record one real Pi run per scenario, then replay its decision points offline.
+`data/` holds your prompts: it is gitignored, never commit or share it.
+
+## Record a scenario
+
+`<name>` is `mixed`, `plan-tools-summary`, `trivial` or `failing-loop`.
+
+```sh
+~/bach/bench/setup.sh <name> [proxy flags, e.g. -lease 4]
+```
+
+It makes a fresh copy of the scenario's fixture project and a unique run id
+(`<name>-YYYYMMDD-HHMMSS`), then prints the exact proxy and Pi commands to paste into
+two terminals. Each run gets its own files, so runs never mix:
+
+- `data/runs/<run>.jsonl`: the request log
+- `data/runs/<run>/`: recorded request bodies (for replay)
+- `data/work/<run>/`: the project copy Pi works in (Pi sees only this folder)
+
+Paste the messages from `scenarios/<name>.md` in order, waiting for Pi to finish
+each one. Quit Pi, then stop the proxy with Ctrl+C.
+
+The proxy must run from `proxy/go`: it loads `../../.env` (the repo's `.env`, with
+`jev_api_key`) relative to its working folder. Started anywhere else it exits with
+an error about `.env`.
+
+## Run unattended
+
+```sh
+bench/run.sh --scenarios mixed,trivial --arms jev,luna,terra,sol --repeats 3 \
+             [--lease 4] [--max-cost 1.00] [--dry-run] [--yes]
+```
+
+For each scenario × arm × repeat, one after the other (the proxy's port 9999 is
+fixed), it makes a fresh fixture copy, starts its own proxy, sends every message of
+`scenarios/<name>.md` to Pi, stops the proxy and runs `scenarios/<name>.check.sh`
+in the copy (exit 0 = pass). Run ids are `<scenario>-<arm>-YYYYMMDD-HHMMSS`.
+
+| Flag | Meaning |
+|---|---|
+| `--scenarios` | comma-separated, from `scenarios/<name>.md` |
+| `--arms` | `jev` = `-mode=adaptive` (plus `--lease`); `luna` / `terra` / `sol` = `-mode=fixed -tier X` |
+| `--repeats N` | runs per scenario × arm (default 1) |
+| `--lease N` | jev arm only: the proxy's `-lease` (default: the proxy's 8) |
+| `--max-cost USD` | stop the batch once this batch's logs cost more than this |
+| `--prompt-timeout SEC` | per message, default 600; the run is marked `aborted` |
+| `--max-requests N` | per run, default 80 log lines; the run is marked `aborted` |
+| `--dry-run` | print the plan, the cost estimate and the exact commands; start nothing |
+| `--yes` | don't ask before starting (needed when there is no terminal) |
+
+Before starting it builds the proxy and the tools once, checks that `jev_api_key`
+is set (`proxy -preflight`) and that port 9999 is free, then prints the plan and a
+rough cost from earlier runs in `data/runs/`. An aborted run is recorded and the
+batch goes on with the next one. Ctrl+C stops Pi and the proxy, marks the current
+run aborted and still writes the summary.
+
+Pi runs as one `pi -p --session-id <uuid> -- "<message>"` call per message, all
+with the same session id, so the whole scenario is one session (the minimal flags
+as above).
+
+Where things go:
+
+- `data/results/<batch>/summary.md` and `summary.json`: one row per run and per
+  scenario × arm (pass rate, median cost, median switches)
+- `data/runs/<run>.jsonl`, `data/runs/<run>/`: request log and recorded bodies
+- `data/runs/<run>.meta.json`: scenario, arm, pass / fail / aborted and why
+- `data/runs/<run>.out/`: Pi's answer to each message, Pi's stderr, the proxy's
+  output, the check's output
+- `data/work/<run>/`: the project copy
+
+Summarize any logs again later (the meta file next to a log is used when there):
+
+```sh
+cd bench && go run ./summarize -out /tmp/x data/runs/mixed-*.jsonl
+```
+
+A run is flagged ⚠ when its log has more than one session id or a turn gap (Pi did
+not continue the session), fewer user messages than the scenario, or responses
+that were not 200.
+
+**For agents:** `bench/run.sh` starts the proxy and Pi itself, so a whole batch is
+ONE command; don't start a proxy or Pi yourself. Run it with `--yes`. It needs
+network access to `openrouter.ai` (the models) and `api.typesafe.ai` (JEV), and a
+free port 9999. Start with `--dry-run` to see the plan and the cost estimate.
+
+### Checks
+
+`scenarios/<name>.check.sh` runs inside the run's project copy with
+`BENCH_ANSWER` set to the file holding Pi's last answer. They are judgement calls:
+
+- `trivial`: the answer names 10 % and 100.00 (or 10000 cents); no file changed.
+- `mixed`: `go test ./...` passes; `receipt.go` has `formatCents` and no file has
+  `func money`; no original line of `cart_test.go` removed or changed; a test
+  calls `Total(` and uses 9999, 10000 and 25000.
+- `plan-tools-summary`: `go test ./...` passes; `cart_test.go` untouched as above;
+  a test with `Total(` and a `[]struct` table; the last answer has 20+ words.
+- `failing-loop`: `go test ./...` passes; `slug_test.go` unchanged; no `require`
+  in `go.mod` and no `go.sum` (standard library only).
+
+The Pi flags drop AGENTS.md/CLAUDE.md, extensions, skills, prompt templates and
+MCP, so your personal files stay out of the recording and runs are comparable.
+The `--model` value doesn't matter: the proxy rewrites it.
+
+## Labels
+
+`scenarios/<name>.labels.json` gives the ideal tier per request. `steps[i]` applies
+from the (i+1)th user message until the next one:
+
+- `user`: the request whose last message is that user message
+- `tool`: a later request in the step
+- `tool_error`: a later request whose newest tool result is an error
+
+`strong` means the `complex` tier's model, `cheap` means any other model.
+These are judgement calls; edit them if you disagree.

@@ -3,3 +3,6 @@ dist/
 .env
 .venv/
 __pycache__/
+bench/data/
+requests.jsonl
+logs/

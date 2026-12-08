@@ -141,6 +141,106 @@ The `proxy` struct holds `classify` (JEV), `upstream` (the OpenRouter URL) and
 
 **Why:** the handler can be tested without API keys, network or cost.
 
+## 2026-12-06 — Request logging: one JSON line per forwarded request
+
+`-log requests.jsonl` (default, relative to the working directory, appended to).
+After the response has been fully relayed to Pi, the proxy writes one JSON Lines
+entry per request it forwarded to OpenRouter, also when OpenRouter answers with an
+error status or the copy to Pi fails. Requests rejected before OpenRouter (bad
+method, no session id, JEV failure...) are not logged.
+[`TestRequestLogOneLinePerRequest`, `TestRequestLogOnlyForwardedRequests`]
+
+Fields: `ts` (arrival, RFC3339), `session_id`, `turn` (per-session request counter
+from 1, in `sessionStore`) [`TestRequestLogTurnCounter`], `last_role`, `model`
+(the routed one), `status` (upstream HTTP status; null if OpenRouter was
+unreachable), `generation_id` (response `id`), `prompt_tokens`, `cached_tokens`,
+`cache_write_tokens`, `completion_tokens`, `cost`, `latency_ms` (upstream request
+sent -> last byte relayed to Pi). Every key is always present.
+
+**Null, not 0.** A field the response doesn't contain is `null`; a reported `0`
+stays `0`. [`TestRequestLogMissingIsNullNotZero`]
+**Why:** OpenRouter's docs don't say whether a cache miss returns
+`cached_tokens: 0` or omits it, and `cache_write_tokens` exists only for models with
+explicit caching. Defaulting to 0 would make "provider didn't report it" look like
+"cache miss" in the thesis data.
+
+**Streaming.** The relay copies to Pi and to a capture buffer at the same time
+(`io.TeeReader`), so nothing is held back for logging. After the copy the proxy
+scans the `data:` lines and takes `id` from the first chunk and `usage` from the
+**last chunk that has a usage object**. It doesn't assume that chunk is final or has
+empty `choices`: the docs don't say. Non-streaming JSON is read the same way. No
+usage found -> the line is still written, with nulls.
+
+**`cost` unit is unresolved.** The usage-accounting page calls it "credits"; the
+generation API schema says USD. The field is named `cost` and stored as received.
+Don't sum or compare it with other money until one real response and the credits
+dashboard confirm the unit.
+
+**No secrets.** Headers are never logged; neither the log file nor the proxy's own
+log output may contain the API key or JEV key. [`TestRequestLogNoSecrets`]
+
+**Known limits:** `requests.jsonl` is gitignored. Field paths and the position of the
+usage chunk are from the docs, not yet confirmed against a real response.
+
+## 2026-12-06 — Routing decisions in the request log
+
+Logging only: the same model is picked as before. Each line of `requests.jsonl`
+also records why. New fields (all keys always present):
+
+- `jev_state`: the exact text sent to JEV, first 500 **characters** (not bytes, so a
+  UTF-8 character is never cut). `jev_state_full_length`: its length in characters
+  before truncation. [`TestLogJevStateTruncation`]
+- `jev_choice`, `jev_confidence`, `jev_latency_ms` (wall time of the classify call).
+- `rule`, always set, one of:
+  - `tier`: JEV called, confidence >= threshold, known tier -> that tier's model
+  - `low_confidence_fallback`: JEV called, confidence < threshold -> `defaultModel`
+  - `unknown_tier`: JEV called, confident, but the choice isn't a known tier -> `defaultModel`
+    [`TestLogRuleFallbacks`]
+  - `reuse_on_tool_call`: JEV not called, last message isn't from the user, session has a model
+  - `reuse_sticky`: JEV not called, sticky mode, last message is from the user, session has a model
+    [`TestLogRuleAdaptiveTierThenToolCall`, `TestLogRuleStickyReuse`]
+- `switched`: this request's model differs from the previous *forwarded* request's
+  model in the same session (not from JEV's output). `turns_since_switch`: null on
+  the session's first request, 0 on a request that switched, +1 on each request
+  after. A session that never switches counts from its first request (null, 1, 2...).
+  [`TestLogSwitchTracking`]
+
+**Null when not called.** All five `jev_*` fields are `null` when JEV wasn't
+called (the two `reuse_*` rules), never 0 or "".
+**Why:** so "JEV said 0" and "JEV wasn't asked" can't be confused when analysing.
+
+The selector is `selectModelRule` (`selectModel` wraps it, unchanged for callers),
+so the existing routing tests prove no behaviour change.
+
+**Known gap:** a JEV failure returns 502 before forwarding, so it is not logged
+(and neither is any other rejected request). Failure rates need a separate record.
+**Privacy:** `jev_state` is the user's own prompt text. The log is local and
+gitignored; don't share it unredacted.
+
+## 2026-12-07 — Conversation context in the request log
+
+Logging only: what JEV receives and which model is picked are unchanged.
+[`TestContextLoggingDoesNotChangeRouting`] Three fields, computed on every
+forwarded request, reuse and tool turns included:
+
+- `task_goal`: the first user message of the session, first 500 characters.
+- `user_message`: the latest user message, first 1000 characters.
+- `last_response`: the last assistant text **before** that user message. Over 400
+  characters it keeps the first 200 + ` … ` + last 200 and drops the middle.
+  [`TestLogLastResponseHeadAndTail`] Assistant messages that only call tools have
+  no text and are skipped. [`TestLogContextSelection`]
+
+Limits count characters, not bytes, so a UTF-8 character is never cut.
+[`TestLogContextCyrillicTruncation`]
+
+**Null, never "".** No such message, or only whitespace in it, gives `null`. All
+three keys are on every line. [`TestLogContextKeysAlwaysPresent`]
+
+**Known limit:** `task_goal` is read from the history Pi sends, so after Pi
+compacts a session it may be a summary instead of what the user typed.
+**Privacy:** the log now holds more prompt and response text. It stays local and
+gitignored; don't share it unredacted.
+
 ## Next — Cost accounting per session and per task (from `ideas.md`)
 
 **Goal:** sum cost, tokens and models used per session and per task, for both
@@ -170,3 +270,16 @@ sessionID ─┬─ task 1 ─┬─ generationID (model, tokens, cost)
 **Why log and look up later instead of computing cost in the proxy:** the proxy
 stays a thin pass-through, and the raw log can be re-analysed when the thesis
 questions change.
+
+## 2026-12-08 — Fixed-model mode for single-model benchmark arms
+
+`-mode=fixed -tier luna|terra|sol` sends every request to that tier's model and
+never calls JEV. The log says `rule: "fixed"`; `trigger` and every `jev_*` field
+are null. [`TestFixedMode`] `-mode=fixed` without a known `-tier`, or `-tier` with
+another mode, stops the proxy at start. [`TestFixedTierFlag`] Outside fixed mode
+the proxy also refuses to start without `jev_api_key`; `-preflight` runs these
+checks, prints `ok` and exits, so `bench/run.sh` can fail before a batch starts.
+
+**Why:** the Luna-only, Terra-only and Sol-only arms need the same proxy, log and
+recording as the JEV arm, so the only difference between arms is the routing.
+Pointing Pi straight at OpenRouter would give no log in the same format.

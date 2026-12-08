@@ -1,0 +1,3 @@
+{"session_id":"s1","turn":1,"last_role":"user","model":"openai/gpt-6-luna-pro","status":200,"prompt_tokens":1000,"cached_tokens":0,"completion_tokens":100,"cost":0.001,"switched":false,"trigger":"first_request","jev_latency_ms":300,"jev_message_words":null}
+{"session_id":"s1","turn":2,"last_role":"tool","model":"openai/gpt-6.2-sol-pro","status":200,"prompt_tokens":1500,"cached_tokens":900,"completion_tokens":50,"cost":0.004,"switched":true,"trigger":"lease","jev_latency_ms":200,"jev_message_words":null}
+{"session_id":"s1","turn":3,"last_role":"user","model":"openai/gpt-6.2-sol-pro","status":200,"prompt_tokens":1600,"cached_tokens":1500,"completion_tokens":20,"cost":null,"switched":false,"trigger":"user_message","jev_latency_ms":250,"jev_message_words":5}

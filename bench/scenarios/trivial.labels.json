@@ -1,0 +1,5 @@
+{
+  "steps": [
+    { "user": "cheap", "tool": "cheap", "tool_error": "strong" }
+  ]
+}
