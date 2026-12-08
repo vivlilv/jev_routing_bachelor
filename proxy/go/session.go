@@ -13,6 +13,7 @@ const (
 type route struct {
 	tier   string // follow | build | think
 	effort string // intended reasoning effort, "" = none
+	rounds int    // tool rounds since the last JEV call (the lease counter)
 }
 
 // sessionStore maps sessionID -> route.
@@ -43,6 +44,17 @@ func (s *sessionStore) set(id string, r route) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.routes[id] = r
+}
+
+// addRound counts one more tool round and returns the total since the last JEV
+// call. Reading and writing happen under one lock, so no count is lost.
+func (s *sessionStore) addRound(id string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.routes[id] // a map of structs gives a COPY: change it, then store it back
+	r.rounds++
+	s.routes[id] = r
+	return r.rounds
 }
 
 // nextTurn returns this session's request counter, starting at 1.

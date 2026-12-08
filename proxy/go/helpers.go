@@ -99,7 +99,7 @@ func conversationContext(messages []chatMessage) (taskGoal, userMessage, lastRes
 			continue
 		}
 		if text := messageText(messages[i]); text != "" {
-			short := headAndTail(text, responseEdgeChars)
+			short := headAndTail(text, responseEdgeChars, responseEdgeChars)
 			lastResponse = &short
 			break
 		}
@@ -115,12 +115,12 @@ func optional(s string) *string {
 	return &s
 }
 
-// headAndTail keeps the first and last n characters and drops the middle.
+// headAndTail keeps the first head and last tail characters and drops the middle.
 // []rune has one element per character, so no UTF-8 character is cut in half.
-func headAndTail(s string, n int) string {
+func headAndTail(s string, head, tail int) string {
 	r := []rune(s)
-	if len(r) <= 2*n {
+	if len(r) <= head+tail {
 		return s
 	}
-	return string(r[:n]) + " … " + string(r[len(r)-n:])
+	return string(r[:head]) + " … " + string(r[len(r)-tail:])
 }

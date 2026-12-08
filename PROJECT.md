@@ -57,8 +57,9 @@ Pi ──full request──► Go proxy ──full request (model + effort swapp
 JEV never sees model names, only the labels; code maps label → model. The labels used to be
 `easy` / `mid` / `complex` (see the decision of 2026-12-08, design session).
 
-Terra's ID was given by me and still needs checking against OpenRouter's models list. All
-three prices must come from OpenRouter, not be guessed.
+All three IDs are in OpenRouter's models list (checked 2026-12-08). List prices that day, USD
+per 1M tokens (input / cached / output): Luna 0.10 / 0.01 / 0.50, Terra 1.00 / 0.05 / 5.00,
+Sol 2.00 / 0.10 / 10.00. A provider may charge differently.
 
 ## Scope
 
@@ -66,11 +67,11 @@ three prices must come from OpenRouter, not be guessed.
 
 | Part | What it is | Status |
 |---|---|---|
-| Proxy and routing | Tiers Luna / Terra / Sol, Terra as default | Partly done: Luna and Sol in code, Terra to add |
-| JEV question | Next piece of work → `follow` / `build` / `think` with neutral descriptions | To do |
-| JEV dossier | Last 3 user messages, start + last ~500 chars of last answer, last 8 tool names, error tail | To do |
-| Re-evaluation triggers | User message, tool error (text rule), lease of N rounds (setting, 0 = off) | To do |
-| Rule table | Up/down bars on top probability; unsure → stay on Terra/Sol, Luna → Terra | To do |
+| Proxy and routing | Tiers Luna / Terra / Sol, Terra as default | Done |
+| JEV question | Next piece of work → `follow` / `build` / `think` with neutral descriptions | Done (not yet run against real JEV) |
+| JEV dossier | Last 3 user messages, start + last ~500 chars of last answer, last 8 tool names, error tail | Done (not yet run against real JEV) |
+| Re-evaluation triggers | User message, tool error (text rule), lease of N rounds (setting, 0 = off) | Done (not yet run against real JEV) |
+| Rule table | Up/down bars on top probability; unsure → stay on Terra/Sol, Luna → Terra | Done (not yet run against real JEV) |
 | Reasoning effort | Same model, effort set by code rules, as its own benchmark arm | To do; first verify that changing effort keeps the cache warm |
 | `session_id` passthrough | Keeps requests on the provider that holds the cache | To do |
 | Request log | Usage, routing decision, context fields per request | Done |
@@ -259,8 +260,11 @@ Branch `dev`:
 - `4dcc8c3` JEV routing v1, milestone 1: `follow` / `build` / `think` question, Luna / Terra / Sol tier map,
   JEV probabilities in the log (`jev_probabilities`)
 - `94f6a1f` JEV routing v1, milestone 2: tool-error detector (`proxy/go/toolerror.go`), strings from Pi 1.8.0
-- JEV routing v1, milestone 3: rule table (`proxy/go/rules.go`), up bar 0.6 / down bar 0.8
+- `7b9e11d` JEV routing v1, milestone 3: rule table (`proxy/go/rules.go`), up bar 0.6 / down bar 0.8
   (placeholders), a JEV failure forwards instead of returning 502, `effort_intent` in the log
+- JEV routing v1, milestone 4: triggers (first request, user message, tool error, lease via
+  `-lease`, default 8), the dossier (`proxy/go/dossier.go`), `trigger` in the log, `jev_state`
+  holds the whole dossier. The last tool names are read from each request, not stored.
 
 Elsewhere:
 
@@ -277,21 +281,25 @@ Elsewhere:
 1. Implement `wastedCacheCost` in `~/jev-viz/tax.js`. The formula in its comment is
    outdated; use `max(0, min(prev.prompt_tokens, cur.prompt_tokens) − cur.cached_tokens)`
    wasted tokens × (input − cached input) of the current model.
-2. Add Terra to the tier map and check all three IDs and prices on OpenRouter.
+2. **Done.** Add Terra to the tier map and check all three IDs and prices on OpenRouter.
 3. Pass `session_id` through to OpenRouter.
-4. Put the `follow` / `build` / `think` question and descriptions into `jev_routing.go`.
+4. **Done.** Put the `follow` / `build` / `think` question and descriptions into `jev_routing.go`.
 5. Re-run the 11 test messages (`bench/data/jev-probs.jsonl`) with the new wording; check
    that "Plan how to fix it…" now comes out `think`. Look at the probabilities before
    picking the up/down bars.
-6. Tool-error detector: one function with the text rule, tested with the real Pi samples.
-7. Rule table in code (replaces the old fallback), with tests.
+6. **Done.** Tool-error detector: one function with the text rule, tested with the real Pi samples.
+7. **Done.** Rule table in code (replaces the old fallback), with tests.
 8. Check whether changing reasoning effort keeps the cache warm (one logged test).
 9. Add scenario 4 (escalation) to `bench/scenarios/`; record all four scenarios.
 10. Build the replay bench; tune the bars and the lease (off / 8 / 16).
-11. Implement the dossier and the lease, then the graded live runs.
+11. Implement the dossier and the lease (**done**), then the graded live runs (to do).
 
 ## Open questions
 
+- **Images from tools look like a user message.** When a tool result holds an image (e.g.
+  `read` of a screenshot), Pi 1.8.0 adds a `user` message "Attached image(s) from tool
+  result:" after it (read from Pi's source). The proxy then logs `trigger: user_message` in the
+  middle of a tool loop, and that text shows up in the dossier. Not handled yet.
 - Whether turn-to-turn cache misses on the same model come from provider hops (check
   `provider_name` via `/api/v1/generation?id=`).
 - The cost unit: OpenRouter's docs say both credits and USD.

@@ -257,15 +257,19 @@ func TestRouting(t *testing.T) {
 	}
 }
 
-// JEV must see only the newest user message, not the whole conversation.
-func TestClassifierGetsNewestUserMessage(t *testing.T) {
+// JEV gets the dossier: recent user messages (newest first), not the whole
+// request. The system prompt is never part of it.
+func TestClassifierGetsDossier(t *testing.T) {
 	p, jev, _ := newTestProxy(t, modeAdaptive, ansFollow)
 	send(t, p, "s1", bodyWith(msgsFirst))
 	send(t, p, "s1", bodyWith(msgsFollowUp))
 
-	want := []string{"fix typo", "rewrite everything"}
+	want := []string{
+		"User messages (newest first):\n- fix typo",
+		"User messages (newest first):\n- rewrite everything\n- fix typo\n\nLast answer (start … end):\ndone",
+	}
 	if !reflect.DeepEqual(jev.tasks, want) {
-		t.Errorf("JEV tasks = %q, want %q", jev.tasks, want)
+		t.Errorf("JEV states = %q, want %q", jev.tasks, want)
 	}
 }
 
@@ -278,8 +282,9 @@ func TestUnknownSessionMidToolLoop(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status %d, body %q", rec.Code, rec.Body)
 	}
-	if !reflect.DeepEqual(jev.tasks, []string{"fix typo"}) {
-		t.Errorf("JEV tasks = %q, want [\"fix typo\"]", jev.tasks)
+	want := "User messages (newest first):\n- fix typo\n\nRecent tools:\nread"
+	if !reflect.DeepEqual(jev.tasks, []string{want}) {
+		t.Errorf("JEV states = %q, want %q", jev.tasks, want)
 	}
 	if got := up.models()[0]; got != modelByTier[tierThink] {
 		t.Errorf("routed to %q, want %q", got, modelByTier[tierThink])
@@ -456,6 +461,7 @@ func TestUpstreamUnreachable(t *testing.T) {
 // Meaningful only with -race: the race detector flags unlocked map access.
 func TestConcurrentSessions(t *testing.T) {
 	p, _, _ := newTestProxy(t, modeAdaptive, ansFollow)
+	p.lease = 3 // so the lease counter is exercised too
 
 	var wg sync.WaitGroup
 	for _, session := range []string{"A", "B"} {
@@ -503,7 +509,7 @@ func logLines(t *testing.T, p *proxy) []map[string]any {
 var logKeys = []string{"ts", "session_id", "turn", "last_role", "model", "status", "generation_id",
 	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms",
 	"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms", "jev_probabilities",
-	"rule", "switched", "turns_since_switch", "effort_intent",
+	"rule", "switched", "turns_since_switch", "effort_intent", "trigger",
 	"task_goal", "user_message", "last_response"}
 
 func wantKeys(t *testing.T, line map[string]any) {
@@ -736,7 +742,8 @@ func TestLogRuleAdaptiveTierThenToolCall(t *testing.T) {
 	lines := logLines(t, p)
 
 	l := lines[0]
-	if l["rule"] != "switch_down" || l["jev_state"] != "fix typo" || l["jev_state_full_length"] != float64(8) ||
+	if l["rule"] != "switch_down" || l["jev_state"] != "User messages (newest first):\n- fix typo" ||
+		l["jev_state_full_length"] != float64(40) ||
 		l["jev_choice"] != "follow" || l["jev_confidence"] != 0.99 {
 		t.Errorf("tier line wrong: %v", l)
 	}
@@ -783,31 +790,18 @@ func TestLogRuleFallbacks(t *testing.T) {
 	}
 }
 
-func TestLogJevStateTruncation(t *testing.T) {
-	long := strings.Repeat("ž😀", 300) // 600 characters, 1500 bytes
-	short := "žluťoučký kůň"          // 13 characters
-	for _, tc := range []struct {
-		text     string
-		wantRune int
-		wantFull float64
-	}{{long, 500, 600}, {short, 13, 13}} {
-		p, jev, _ := newTestProxy(t, modeAdaptive, ansFollow)
-		send(t, p, "s1", bodyWith(userMsg(t, tc.text)))
-		l := logLines(t, p)[0]
-		got := l["jev_state"].(string)
-		if !utf8.ValidString(got) || utf8.RuneCountInString(got) != tc.wantRune {
-			t.Errorf("jev_state: valid=%v runes=%d, want %d", utf8.ValidString(got), utf8.RuneCountInString(got), tc.wantRune)
-		}
-		if l["jev_state_full_length"] != tc.wantFull {
-			t.Errorf("full_length = %v, want %v", l["jev_state_full_length"], tc.wantFull)
-		}
-		if !strings.HasPrefix(tc.text, got) {
-			t.Errorf("jev_state is not a prefix of the sent state")
-		}
-		// the state JEV received is complete; only the log is truncated
-		if jev.tasks[0] != tc.text {
-			t.Errorf("JEV got a modified state")
-		}
+// jev_state is exactly what JEV received, not shortened for the log.
+func TestLogJevStateIsWholeDossier(t *testing.T) {
+	p, jev, _ := newTestProxy(t, modeAdaptive, ansFollow)
+	send(t, p, "s1", bodyWith(userMsg(t, strings.Repeat("ž😀", 300)))) // 600 characters
+	l := logLines(t, p)[0]
+	got, _ := l["jev_state"].(string)
+	if got != jev.tasks[0] {
+		t.Errorf("jev_state differs from what JEV received")
+	}
+	n := utf8.RuneCountInString(got)
+	if n <= 500 || l["jev_state_full_length"] != float64(n) {
+		t.Errorf("length = %d, jev_state_full_length = %v", n, l["jev_state_full_length"])
 	}
 }
 
@@ -1025,18 +1019,18 @@ func TestContextLoggingDoesNotChangeRouting(t *testing.T) {
 	cases := []struct {
 		mode      routingMode
 		want      []want
-		wantTasks []string
+		wantAsked []string // the newest user message in each state JEV got
 	}{
 		{modeAdaptive, []want{
 			{modelByTier[tierFollow], "switch_down"},
 			{modelByTier[tierFollow], "reuse_on_tool_call"},
 			{modelByTier[tierThink], "switch_up"},
-		}, []string{"fix typo", "rewrite everything"}},
+		}, []string{"- fix typo", "- rewrite everything"}},
 		{modeSticky, []want{
 			{modelByTier[tierFollow], "switch_down"},
 			{modelByTier[tierFollow], "reuse_on_tool_call"},
 			{modelByTier[tierFollow], "reuse_sticky"},
-		}, []string{"fix typo"}},
+		}, []string{"- fix typo"}},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.mode), func(t *testing.T) {
@@ -1050,8 +1044,13 @@ func TestContextLoggingDoesNotChangeRouting(t *testing.T) {
 					t.Errorf("request %d: model=%q rule=%v, want %q/%q", i, models[i], lines[i]["rule"], w.model, w.rule)
 				}
 			}
-			if !reflect.DeepEqual(jev.tasks, tc.wantTasks) {
-				t.Errorf("JEV tasks = %q, want %q", jev.tasks, tc.wantTasks)
+			if len(jev.tasks) != len(tc.wantAsked) {
+				t.Fatalf("JEV states = %q", jev.tasks)
+			}
+			for i, newest := range tc.wantAsked {
+				if !strings.HasPrefix(jev.tasks[i], "User messages (newest first):\n"+newest) {
+					t.Errorf("JEV state %d = %q, want newest %q", i, jev.tasks[i], newest)
+				}
 			}
 		})
 	}

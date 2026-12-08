@@ -32,7 +32,7 @@ type logRecord struct {
 	LatencyMs        int64    `json:"latency_ms"`
 
 	// Routing decision. The jev_* fields are null when JEV was not called.
-	JevState           *string  `json:"jev_state"` // first 500 characters of what JEV saw
+	JevState           *string  `json:"jev_state"` // the whole dossier JEV saw
 	JevStateFullLength *int     `json:"jev_state_full_length"`
 	JevChoice          *string  `json:"jev_choice"`
 	JevConfidence      *float64 `json:"jev_confidence"`
@@ -43,14 +43,14 @@ type logRecord struct {
 	Switched         bool               `json:"switched"`
 	TurnsSinceSwitch *int               `json:"turns_since_switch"`
 	EffortIntent     *string            `json:"effort_intent"` // intended only; not sent upstream
+	// why JEV was asked; null when it was not
+	Trigger *string `json:"trigger"`
 
 	// Conversation context, set on every line; null when there is no text.
 	TaskGoal     *string `json:"task_goal"`     // first user message of the session
 	UserMessage  *string `json:"user_message"`  // latest user message
 	LastResponse *string `json:"last_response"` // assistant text before it, head and tail
 }
-
-const jevStateMaxChars = 500
 
 // truncateChars returns the first max characters of s and s's full length in
 // characters. Go strings are bytes; converting to []rune gives one element per

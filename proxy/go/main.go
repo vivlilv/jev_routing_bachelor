@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"time"
+	"unicode/utf8"
 
 	"github.com/joho/godotenv"
 )
@@ -18,6 +19,7 @@ import (
 // outside world (classify, upstream, client) are injected so tests can swap in fakes.
 type proxy struct {
 	mode     routingMode
+	lease    int // ask JEV again after this many tool rounds; 0 = off
 	store    *sessionStore
 	classify func(ctx context.Context, task string) (jevAnswer, error)
 	upstream string // OpenRouter chat completions URL
@@ -30,7 +32,11 @@ func main() {
 	mode := flag.String("mode", "adaptive", "routing mode: sticky | adaptive")
 	logPath := flag.String("log", "requests.jsonl", "per-request usage log (JSON Lines, appended)")
 	recordDir := flag.String("record", "", "also save each forwarded request body under this folder (off when empty)")
+	lease := flag.Int("lease", 8, "adaptive mode: ask JEV again after this many tool rounds (0 = off)")
 	flag.Parse()
+	if *lease < 0 {
+		log.Fatalf("-lease must be 0 or more, got %d", *lease)
+	}
 	if *mode != string(modeSticky) && *mode != string(modeAdaptive) {
 		log.Fatalf("unknown -mode %q", *mode)
 	}
@@ -45,6 +51,7 @@ func main() {
 	jevKey := os.Getenv("jev_api_key")
 	p := &proxy{
 		mode:  routingMode(*mode),
+		lease: *lease,
 		store: newSessionStore(),
 		// closure captures jevKey, so the handler never sees the key
 		classify: func(ctx context.Context, task string) (jevAnswer, error) {
@@ -129,28 +136,31 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	var rule string
 	var jev jevLog // stays zero (all nil) when JEV is not called
 
-	if !known || (p.mode == modeAdaptive && lastRole == "user") {
-		task := lastUserTask(messages)
-		if task == "" {
+	trigger, failure := p.trigger(sessionID, known, messages)
+	if trigger != "" {
+		// a new task must have text to judge; mid tool loop the history is enough
+		if (trigger == triggerFirstRequest || trigger == triggerUserMessage) && lastUserTask(messages) == "" {
 			http.Error(w, "no user message found", http.StatusBadRequest)
 			return
 		}
+		state := buildDossier(messages, failure)
 		jevStart := time.Now()
-		answer, err := p.classify(r.Context(), task)
+		answer, err := p.classify(r.Context(), state)
 		jevMs := time.Since(jevStart).Milliseconds()
-		state, full := truncateChars(task, jevStateMaxChars)
-		jev = jevLog{state: &state, fullLen: &full, ms: &jevMs}
+		length := utf8.RuneCountInString(state)
+		jev = jevLog{state: &state, fullLen: &length, ms: &jevMs}
 		if err != nil {
 			// not fatal: the rule table's "unsure" row picks the model
 			log.Printf("Jev classification failed: %v", err)
 		} else {
 			jev.choice, jev.conf, jev.probs = &answer.Choice, &answer.Confidence, answer.Probabilities
 		}
-		next.tier, rule = decide(answer, err, current.tier, false)
+		next.tier, rule = decide(answer, err, current.tier, trigger == triggerToolError)
 		next.effort = nextEffort(current, next.tier, rule)
+		next.rounds = 0 // any JEV call restarts the lease
 		p.store.set(sessionID, next)
-		log.Printf("session=%s mode=%s CLASSIFY choice=%q top=%.2f rule=%s -> %s",
-			sessionID, p.mode, answer.Choice, answer.topProbability(), rule, modelByTier[next.tier])
+		log.Printf("session=%s mode=%s CLASSIFY trigger=%s choice=%q top=%.2f rule=%s -> %s",
+			sessionID, p.mode, trigger, answer.Choice, answer.topProbability(), rule, modelByTier[next.tier])
 	} else {
 		if lastRole == "user" {
 			rule = ruleReuseSticky // only reachable in sticky mode
@@ -206,6 +216,7 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	rec.JevProbabilities = jev.probs
 	rec.Rule = rule
 	rec.EffortIntent = optional(next.effort)
+	rec.Trigger = optional(trigger)
 	rec.TaskGoal, rec.UserMessage, rec.LastResponse = conversationContext(messages)
 	rec.Switched, rec.TurnsSinceSwitch = p.store.recordForward(sessionID, model)
 	start := time.Now()
@@ -241,6 +252,38 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	rec.Status = &status
 	applyResponse(&rec, captured.Bytes(), resp.Header.Get("Content-Type"))
 	p.finish(rec, inbound)
+}
+
+// Why JEV is asked; written to the request log's "trigger" field.
+const (
+	triggerFirstRequest = "first_request"
+	triggerUserMessage  = "user_message"
+	triggerToolError    = "tool_error"
+	triggerLease        = "lease"
+)
+
+// trigger says whether this request asks JEV ("" = no). failure is set only for
+// a tool error. It also counts tool rounds for the lease.
+func (p *proxy) trigger(sessionID string, known bool, messages []chatMessage) (string, *toolFailure) {
+	if !known {
+		return triggerFirstRequest, nil
+	}
+	if p.mode == modeSticky {
+		return "", nil // sticky asks once per session
+	}
+	switch messages[len(messages)-1].Role {
+	case "user":
+		return triggerUserMessage, nil
+	case "tool":
+		rounds := p.store.addRound(sessionID)
+		if failure := failedInLatestRound(messages); failure != nil {
+			return triggerToolError, failure
+		}
+		if p.lease > 0 && rounds >= p.lease {
+			return triggerLease, nil
+		}
+	}
+	return "", nil
 }
 
 // finish writes the log line and then, if recording, the request body.
