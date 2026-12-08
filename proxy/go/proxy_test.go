@@ -288,27 +288,6 @@ func TestUnknownSessionMidToolLoop(t *testing.T) {
 
 // ---------- pure functions: criteria 6–7 ----------
 
-func TestSelectModel(t *testing.T) {
-	cases := []struct {
-		name   string
-		answer jevAnswer
-		want   string
-	}{
-		{"confident follow", ans(tierFollow, 0.99), modelByTier[tierFollow]},
-		{"confident think", ans(tierThink, 0.90), modelByTier[tierThink]},
-		{"exactly at threshold", ans(tierBuild, confidenceThreshold), modelByTier[tierBuild]},
-		{"low confidence", ans(tierThink, 0.50), modelByTier[tierBuild]},
-		{"unknown tier", ans("galaxy-brain", 0.99), modelByTier[tierBuild]},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := selectModel(tc.answer); got != tc.want {
-				t.Errorf("selectModel(%+v) = %q, want %q", tc.answer, got, tc.want)
-			}
-		})
-	}
-}
-
 func TestLastUserTask(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -430,27 +409,35 @@ func TestRejectsBadRequests(t *testing.T) {
 	}
 }
 
-// 14. A JEV failure returns 502 and stores nothing, so the next request retries.
-func TestClassifierFailureIsNotStored(t *testing.T) {
-	p, jev, up := newTestProxy(t, modeSticky, ansFollow)
+// 14. A JEV failure no longer fails the request: it is forwarded to Terra, which
+// is stored, and JEV is tried again at the next trigger.
+func TestClassifierFailureRoutesToTerra(t *testing.T) {
+	p, jev, up := newTestProxy(t, modeAdaptive, ansThink)
 	jev.err = errors.New("jev down")
 
-	if rec := send(t, p, "s1", bodyWith(msgsFirst)); rec.Code != http.StatusBadGateway {
-		t.Fatalf("status = %d, want 502", rec.Code)
+	if rec := send(t, p, "s1", bodyWith(msgsFirst)); rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, want 200", rec.Code)
 	}
-	if _, ok := p.store.get("s1"); ok {
-		t.Fatal("failed classification was stored")
+	if r, ok := p.store.get("s1"); !ok || r.tier != tierBuild {
+		t.Fatalf("stored route = %+v (%v), want build", r, ok)
 	}
+	send(t, p, "s1", bodyWith(msgsToolTurn)) // no trigger: reuse, no retry
+	jev.err = nil                            // JEV recovers
+	send(t, p, "s1", bodyWith(msgsFollowUp))
 
-	jev.err = nil // JEV recovers
-	if rec := send(t, p, "s1", bodyWith(msgsToolTurn)); rec.Code != http.StatusOK {
-		t.Fatalf("retry status = %d, want 200", rec.Code)
-	}
 	if jev.calls() != 2 {
-		t.Errorf("JEV calls = %d, want 2 (failure + retry)", jev.calls())
+		t.Errorf("JEV calls = %d, want 2", jev.calls())
 	}
-	if got := up.models(); len(got) != 1 || got[0] != modelByTier[tierFollow] {
-		t.Errorf("upstream models = %q", got)
+	want := []string{modelByTier[tierBuild], modelByTier[tierBuild], modelByTier[tierThink]}
+	if got := up.models(); !reflect.DeepEqual(got, want) {
+		t.Errorf("upstream models = %q, want %q", got, want)
+	}
+	l := logLines(t, p)[0]
+	if l["rule"] != "unsure_default_terra" || l["jev_choice"] != nil || l["jev_probabilities"] != nil {
+		t.Errorf("failure line: %v", l)
+	}
+	if l["jev_state"] == nil || l["jev_latency_ms"] == nil {
+		t.Errorf("failure line should still show what was asked: %v", l)
 	}
 }
 
@@ -516,7 +503,7 @@ func logLines(t *testing.T, p *proxy) []map[string]any {
 var logKeys = []string{"ts", "session_id", "turn", "last_role", "model", "status", "generation_id",
 	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms",
 	"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms", "jev_probabilities",
-	"rule", "switched", "turns_since_switch",
+	"rule", "switched", "turns_since_switch", "effort_intent",
 	"task_goal", "user_message", "last_response"}
 
 func wantKeys(t *testing.T, line map[string]any) {
@@ -749,7 +736,7 @@ func TestLogRuleAdaptiveTierThenToolCall(t *testing.T) {
 	lines := logLines(t, p)
 
 	l := lines[0]
-	if l["rule"] != "tier" || l["jev_state"] != "fix typo" || l["jev_state_full_length"] != float64(8) ||
+	if l["rule"] != "switch_down" || l["jev_state"] != "fix typo" || l["jev_state_full_length"] != float64(8) ||
 		l["jev_choice"] != "follow" || l["jev_confidence"] != 0.99 {
 		t.Errorf("tier line wrong: %v", l)
 	}
@@ -775,18 +762,18 @@ func TestLogRuleStickyReuse(t *testing.T) {
 
 func TestLogRuleFallbacks(t *testing.T) {
 	cases := []struct {
-		name, rule string
-		answer     jevAnswer
+		name   string
+		answer jevAnswer
 	}{
-		{"low confidence", "low_confidence_fallback", ans(tierThink, 0.50)},
-		{"unknown tier", "unknown_tier", ans("galaxy-brain", 0.99)},
+		{"below the bar", ans(tierThink, 0.50)},
+		{"unknown label", ans("galaxy-brain", 0.99)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _, up := newTestProxy(t, modeSticky, tc.answer)
 			send(t, p, "s1", bodyWith(msgsFirst))
 			l := logLines(t, p)[0]
-			if l["rule"] != tc.rule || l["model"] != modelByTier[tierBuild] || up.models()[0] != modelByTier[tierBuild] {
+			if l["rule"] != "unsure_default_terra" || l["model"] != modelByTier[tierBuild] || up.models()[0] != modelByTier[tierBuild] {
 				t.Errorf("rule=%v model=%v upstream=%v", l["rule"], l["model"], up.models())
 			}
 			if l["jev_choice"] != tc.answer.Choice {
@@ -1041,12 +1028,12 @@ func TestContextLoggingDoesNotChangeRouting(t *testing.T) {
 		wantTasks []string
 	}{
 		{modeAdaptive, []want{
-			{modelByTier[tierFollow], "tier"},
+			{modelByTier[tierFollow], "switch_down"},
 			{modelByTier[tierFollow], "reuse_on_tool_call"},
-			{modelByTier[tierThink], "tier"},
+			{modelByTier[tierThink], "switch_up"},
 		}, []string{"fix typo", "rewrite everything"}},
 		{modeSticky, []want{
-			{modelByTier[tierFollow], "tier"},
+			{modelByTier[tierFollow], "switch_down"},
 			{modelByTier[tierFollow], "reuse_on_tool_call"},
 			{modelByTier[tierFollow], "reuse_sticky"},
 		}, []string{"fix typo"}},

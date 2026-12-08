@@ -42,6 +42,7 @@ type logRecord struct {
 	Rule             string             `json:"rule"`
 	Switched         bool               `json:"switched"`
 	TurnsSinceSwitch *int               `json:"turns_since_switch"`
+	EffortIntent     *string            `json:"effort_intent"` // intended only; not sent upstream
 
 	// Conversation context, set on every line; null when there is no text.
 	TaskGoal     *string `json:"task_goal"`     // first user message of the session

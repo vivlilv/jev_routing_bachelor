@@ -9,12 +9,18 @@ const (
 	modeAdaptive routingMode = "adaptive"
 )
 
-// sessionStore maps sessionID -> chosen model.
+// route is what the proxy remembers about where a session is (RAM only).
+type route struct {
+	tier   string // follow | build | think
+	effort string // intended reasoning effort, "" = none
+}
+
+// sessionStore maps sessionID -> route.
 // Several Pi sessions hit the proxy at once, and net/http runs each request in
 // its own goroutine, so map access must be locked (Go maps aren't safe for concurrent writes).
 type sessionStore struct {
 	mu     sync.RWMutex
-	models map[string]string
+	routes map[string]route
 	turns  map[string]int // sessionID -> requests forwarded so far
 
 	lastModel   map[string]string // sessionID -> model of the previous FORWARDED request
@@ -22,21 +28,21 @@ type sessionStore struct {
 }
 
 func newSessionStore() *sessionStore {
-	return &sessionStore{models: make(map[string]string), turns: make(map[string]int),
+	return &sessionStore{routes: make(map[string]route), turns: make(map[string]int),
 		lastModel: make(map[string]string), sinceSwitch: make(map[string]int)}
 }
 
-func (s *sessionStore) get(id string) (string, bool) {
+func (s *sessionStore) get(id string) (route, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	m, ok := s.models[id]
-	return m, ok
+	r, ok := s.routes[id]
+	return r, ok
 }
 
-func (s *sessionStore) set(id, model string) {
+func (s *sessionStore) set(id string, r route) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.models[id] = model
+	s.routes[id] = r
 }
 
 // nextTurn returns this session's request counter, starting at 1.

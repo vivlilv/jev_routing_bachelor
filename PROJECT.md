@@ -258,7 +258,9 @@ Branch `dev`:
 - `ab0cf72` design session written down; `capture.go` deleted
 - `4dcc8c3` JEV routing v1, milestone 1: `follow` / `build` / `think` question, Luna / Terra / Sol tier map,
   JEV probabilities in the log (`jev_probabilities`)
-- JEV routing v1, milestone 2: tool-error detector (`proxy/go/toolerror.go`), strings from Pi 1.8.0
+- `94f6a1f` JEV routing v1, milestone 2: tool-error detector (`proxy/go/toolerror.go`), strings from Pi 1.8.0
+- JEV routing v1, milestone 3: rule table (`proxy/go/rules.go`), up bar 0.6 / down bar 0.8
+  (placeholders), a JEV failure forwards instead of returning 502, `effort_intent` in the log
 
 Elsewhere:
 

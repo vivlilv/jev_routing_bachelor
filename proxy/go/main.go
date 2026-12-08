@@ -124,7 +124,8 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	}
 
 	lastRole := messages[len(messages)-1].Role
-	model, known := p.store.get(sessionID)
+	current, known := p.store.get(sessionID)
+	next := current
 	var rule string
 	var jev jevLog // stays zero (all nil) when JEV is not called
 
@@ -137,26 +138,28 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 		jevStart := time.Now()
 		answer, err := p.classify(r.Context(), task)
 		jevMs := time.Since(jevStart).Milliseconds()
-		if err != nil {
-			log.Printf("Jev classification failed: %v", err)
-			http.Error(w, "classification failed", http.StatusBadGateway)
-			return
-		}
-		model, rule = selectModelRule(answer)
 		state, full := truncateChars(task, jevStateMaxChars)
-		jev = jevLog{state: &state, fullLen: &full, choice: &answer.Choice, conf: &answer.Confidence, ms: &jevMs,
-			probs: answer.Probabilities}
-		p.store.set(sessionID, model)
-		log.Printf("session=%s mode=%s CLASSIFY tier=%q conf=%.2f -> %s",
-			sessionID, p.mode, answer.Choice, answer.Confidence, model)
+		jev = jevLog{state: &state, fullLen: &full, ms: &jevMs}
+		if err != nil {
+			// not fatal: the rule table's "unsure" row picks the model
+			log.Printf("Jev classification failed: %v", err)
+		} else {
+			jev.choice, jev.conf, jev.probs = &answer.Choice, &answer.Confidence, answer.Probabilities
+		}
+		next.tier, rule = decide(answer, err, current.tier, false)
+		next.effort = nextEffort(current, next.tier, rule)
+		p.store.set(sessionID, next)
+		log.Printf("session=%s mode=%s CLASSIFY choice=%q top=%.2f rule=%s -> %s",
+			sessionID, p.mode, answer.Choice, answer.topProbability(), rule, modelByTier[next.tier])
 	} else {
 		if lastRole == "user" {
 			rule = ruleReuseSticky // only reachable in sticky mode
 		} else {
 			rule = ruleReuseOnToolCall
 		}
-		log.Printf("session=%s mode=%s REUSE role=%s -> %s", sessionID, p.mode, lastRole, model)
+		log.Printf("session=%s mode=%s REUSE role=%s -> %s", sessionID, p.mode, lastRole, modelByTier[next.tier])
 	}
+	model := modelByTier[next.tier]
 
 	// rewrite "model" in the body
 	modelJSON, err := json.Marshal(model)
@@ -202,6 +205,7 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	rec.JevConfidence, rec.JevLatencyMs = jev.conf, jev.ms
 	rec.JevProbabilities = jev.probs
 	rec.Rule = rule
+	rec.EffortIntent = optional(next.effort)
 	rec.TaskGoal, rec.UserMessage, rec.LastResponse = conversationContext(messages)
 	rec.Switched, rec.TurnsSinceSwitch = p.store.recordForward(sessionID, model)
 	start := time.Now()

@@ -15,10 +15,7 @@ import (
 	"time"
 )
 
-const (
-	jevEndpoint         = "https://api.typesafe.ai/v1/systemone"
-	confidenceThreshold = 0.85
-)
+const jevEndpoint = "https://api.typesafe.ai/v1/systemone"
 
 // The labels JEV chooses between. They name the kind of work, not a model, so
 // swapping a model doesn't change the question.
@@ -110,32 +107,4 @@ func classifyTask(ctx context.Context, apiKey, task string) (jevAnswer, error) {
 	}
 
 	return answer, nil
-}
-
-// Why a model was picked; written to the request log's "rule" field.
-const (
-	ruleTier            = "tier"
-	ruleLowConfidence   = "low_confidence_fallback"
-	ruleUnknownTier     = "unknown_tier"
-	ruleReuseOnToolCall = "reuse_on_tool_call"
-	ruleReuseSticky     = "reuse_sticky"
-)
-
-// selectModel picks the model for a JEV answer.
-func selectModel(answer jevAnswer) string {
-	model, _ := selectModelRule(answer)
-	return model
-}
-
-// selectModelRule is selectModel plus the reason. A Go function can return
-// several values; callers that don't need one assign it to _ (as above).
-func selectModelRule(answer jevAnswer) (model, rule string) {
-	if answer.Confidence < confidenceThreshold {
-		return modelByTier[tierBuild], ruleLowConfidence
-	}
-	model, ok := modelByTier[answer.Choice]
-	if !ok {
-		return modelByTier[tierBuild], ruleUnknownTier // unknown tier also falls back
-	}
-	return model, ruleTier
 }
