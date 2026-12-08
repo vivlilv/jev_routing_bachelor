@@ -121,9 +121,14 @@ func newTestProxy(t *testing.T, mode routingMode, answers ...jevAnswer) (*proxy,
 // ---------- request helpers ----------
 
 var (
-	ansEasy    = jevAnswer{Choice: "easy", Confidence: 0.99}
-	ansComplex = jevAnswer{Choice: "complex", Confidence: 0.99}
+	ansFollow = ans(tierFollow, 0.99)
+	ansThink  = ans(tierThink, 0.99)
 )
+
+// ans builds a JEV answer whose confidence and top probability are both p.
+func ans(choice string, p float64) jevAnswer {
+	return jevAnswer{Choice: choice, Confidence: p, Probabilities: map[string]float64{choice: p}}
+}
 
 // Conversations as Pi would send them. Each is the FULL history at that moment.
 const (
@@ -179,51 +184,51 @@ func TestRouting(t *testing.T) {
 		{
 			name:    "first request classifies and routes to tier model",
 			modes:   []routingMode{modeSticky, modeAdaptive},
-			answers: []jevAnswer{ansEasy},
+			answers: []jevAnswer{ansFollow},
 			steps: []step{
-				{"s1", msgsFirst, modelByTier["easy"]},
+				{"s1", msgsFirst, modelByTier[tierFollow]},
 			},
 			wantCalls: 1,
 		},
 		{
 			name:    "sticky ignores a new user task",
 			modes:   []routingMode{modeSticky},
-			answers: []jevAnswer{ansEasy, ansComplex},
+			answers: []jevAnswer{ansFollow, ansThink},
 			steps: []step{
-				{"s1", msgsFirst, modelByTier["easy"]},
-				{"s1", msgsFollowUp, modelByTier["easy"]},
+				{"s1", msgsFirst, modelByTier[tierFollow]},
+				{"s1", msgsFollowUp, modelByTier[tierFollow]},
 			},
 			wantCalls: 1,
 		},
 		{
 			name:    "adaptive reclassifies a new user task",
 			modes:   []routingMode{modeAdaptive},
-			answers: []jevAnswer{ansEasy, ansComplex},
+			answers: []jevAnswer{ansFollow, ansThink},
 			steps: []step{
-				{"s1", msgsFirst, modelByTier["easy"]},
-				{"s1", msgsFollowUp, modelByTier["complex"]},
+				{"s1", msgsFirst, modelByTier[tierFollow]},
+				{"s1", msgsFollowUp, modelByTier[tierThink]},
 			},
 			wantCalls: 2,
 		},
 		{
 			name:    "tool turn reuses the stored model",
 			modes:   []routingMode{modeSticky, modeAdaptive},
-			answers: []jevAnswer{ansEasy, ansComplex},
+			answers: []jevAnswer{ansFollow, ansThink},
 			steps: []step{
-				{"s1", msgsFirst, modelByTier["easy"]},
-				{"s1", msgsToolTurn, modelByTier["easy"]},
+				{"s1", msgsFirst, modelByTier[tierFollow]},
+				{"s1", msgsToolTurn, modelByTier[tierFollow]},
 			},
 			wantCalls: 1,
 		},
 		{
 			name:    "sessions do not overwrite each other",
 			modes:   []routingMode{modeSticky, modeAdaptive},
-			answers: []jevAnswer{ansEasy, ansComplex},
+			answers: []jevAnswer{ansFollow, ansThink},
 			steps: []step{
-				{"A", msgsFirst, modelByTier["easy"]},
-				{"B", msgsFirst, modelByTier["complex"]},
-				{"A", msgsToolTurn, modelByTier["easy"]},
-				{"B", msgsToolTurn, modelByTier["complex"]},
+				{"A", msgsFirst, modelByTier[tierFollow]},
+				{"B", msgsFirst, modelByTier[tierThink]},
+				{"A", msgsToolTurn, modelByTier[tierFollow]},
+				{"B", msgsToolTurn, modelByTier[tierThink]},
 			},
 			wantCalls: 2,
 		},
@@ -254,7 +259,7 @@ func TestRouting(t *testing.T) {
 
 // JEV must see only the newest user message, not the whole conversation.
 func TestClassifierGetsNewestUserMessage(t *testing.T) {
-	p, jev, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	p, jev, _ := newTestProxy(t, modeAdaptive, ansFollow)
 	send(t, p, "s1", bodyWith(msgsFirst))
 	send(t, p, "s1", bodyWith(msgsFollowUp))
 
@@ -267,7 +272,7 @@ func TestClassifierGetsNewestUserMessage(t *testing.T) {
 // After a proxy restart the session is unknown but the last message may be a
 // tool result: classification must walk back to the user's task.
 func TestUnknownSessionMidToolLoop(t *testing.T) {
-	p, jev, up := newTestProxy(t, modeSticky, ansComplex)
+	p, jev, up := newTestProxy(t, modeSticky, ansThink)
 	rec := send(t, p, "s1", bodyWith(msgsToolTurn))
 
 	if rec.Code != http.StatusOK {
@@ -276,8 +281,8 @@ func TestUnknownSessionMidToolLoop(t *testing.T) {
 	if !reflect.DeepEqual(jev.tasks, []string{"fix typo"}) {
 		t.Errorf("JEV tasks = %q, want [\"fix typo\"]", jev.tasks)
 	}
-	if got := up.models()[0]; got != modelByTier["complex"] {
-		t.Errorf("routed to %q, want %q", got, modelByTier["complex"])
+	if got := up.models()[0]; got != modelByTier[tierThink] {
+		t.Errorf("routed to %q, want %q", got, modelByTier[tierThink])
 	}
 }
 
@@ -289,11 +294,11 @@ func TestSelectModel(t *testing.T) {
 		answer jevAnswer
 		want   string
 	}{
-		{"confident easy", jevAnswer{"easy", 0.99}, modelByTier["easy"]},
-		{"confident complex", jevAnswer{"complex", 0.90}, modelByTier["complex"]},
-		{"exactly at threshold", jevAnswer{"mid", confidenceThreshold}, modelByTier["mid"]},
-		{"low confidence", jevAnswer{"complex", 0.50}, defaultModel},
-		{"unknown tier", jevAnswer{"galaxy-brain", 0.99}, defaultModel},
+		{"confident follow", ans(tierFollow, 0.99), modelByTier[tierFollow]},
+		{"confident think", ans(tierThink, 0.90), modelByTier[tierThink]},
+		{"exactly at threshold", ans(tierBuild, confidenceThreshold), modelByTier[tierBuild]},
+		{"low confidence", ans(tierThink, 0.50), modelByTier[tierBuild]},
+		{"unknown tier", ans("galaxy-brain", 0.99), modelByTier[tierBuild]},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -333,7 +338,7 @@ func TestLastUserTask(t *testing.T) {
 // ---------- passthrough: criteria 8–10 ----------
 
 func TestPassthrough(t *testing.T) {
-	p, _, up := newTestProxy(t, modeSticky, ansEasy)
+	p, _, up := newTestProxy(t, modeSticky, ansFollow)
 	up.status = http.StatusTeapot // any non-200, to prove status is relayed
 	up.reply = `{"from":"upstream"}`
 
@@ -348,8 +353,8 @@ func TestPassthrough(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := up.requests[0].body
-	if got["model"] != modelByTier["easy"] {
-		t.Errorf("model = %v, want %q", got["model"], modelByTier["easy"])
+	if got["model"] != modelByTier[tierFollow] {
+		t.Errorf("model = %v, want %q", got["model"], modelByTier[tierFollow])
 	}
 	delete(want, "model")
 	delete(got, "model")
@@ -372,7 +377,7 @@ func TestPassthrough(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "application/json" {
 		t.Errorf("Content-Type = %q", ct)
 	}
-	if m := rec.Header().Get("X-Routed-Model"); m != modelByTier["easy"] {
+	if m := rec.Header().Get("X-Routed-Model"); m != modelByTier[tierFollow] {
 		t.Errorf("X-Routed-Model = %q", m)
 	}
 }
@@ -400,7 +405,7 @@ func TestRejectsBadRequests(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p, jev, up := newTestProxy(t, modeAdaptive, ansEasy)
+			p, jev, up := newTestProxy(t, modeAdaptive, ansFollow)
 
 			req := httptest.NewRequest(tc.method, "/v1/chat/completions", strings.NewReader(tc.body))
 			if tc.session != "" {
@@ -427,7 +432,7 @@ func TestRejectsBadRequests(t *testing.T) {
 
 // 14. A JEV failure returns 502 and stores nothing, so the next request retries.
 func TestClassifierFailureIsNotStored(t *testing.T) {
-	p, jev, up := newTestProxy(t, modeSticky, ansEasy)
+	p, jev, up := newTestProxy(t, modeSticky, ansFollow)
 	jev.err = errors.New("jev down")
 
 	if rec := send(t, p, "s1", bodyWith(msgsFirst)); rec.Code != http.StatusBadGateway {
@@ -444,13 +449,13 @@ func TestClassifierFailureIsNotStored(t *testing.T) {
 	if jev.calls() != 2 {
 		t.Errorf("JEV calls = %d, want 2 (failure + retry)", jev.calls())
 	}
-	if got := up.models(); len(got) != 1 || got[0] != modelByTier["easy"] {
+	if got := up.models(); len(got) != 1 || got[0] != modelByTier[tierFollow] {
 		t.Errorf("upstream models = %q", got)
 	}
 }
 
 func TestUpstreamUnreachable(t *testing.T) {
-	p, _, _ := newTestProxy(t, modeSticky, ansEasy)
+	p, _, _ := newTestProxy(t, modeSticky, ansFollow)
 	p.upstream = "http://127.0.0.1:1" // nothing listens on port 1
 	p.client = http.DefaultClient
 
@@ -463,7 +468,7 @@ func TestUpstreamUnreachable(t *testing.T) {
 
 // Meaningful only with -race: the race detector flags unlocked map access.
 func TestConcurrentSessions(t *testing.T) {
-	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	p, _, _ := newTestProxy(t, modeAdaptive, ansFollow)
 
 	var wg sync.WaitGroup
 	for _, session := range []string{"A", "B"} {
@@ -510,7 +515,7 @@ func logLines(t *testing.T, p *proxy) []map[string]any {
 
 var logKeys = []string{"ts", "session_id", "turn", "last_role", "model", "status", "generation_id",
 	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms",
-	"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms",
+	"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms", "jev_probabilities",
 	"rule", "switched", "turns_since_switch",
 	"task_goal", "user_message", "last_response"}
 
@@ -561,7 +566,7 @@ func TestRequestLogOneLinePerRequest(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			p, _, up := newTestProxy(t, modeSticky, ansEasy)
+			p, _, up := newTestProxy(t, modeSticky, ansFollow)
 			up.status, up.ctype, up.reply = tc.status, tc.ctype, tc.reply
 			rec := send(t, p, "s1", bodyWith(msgsToolTurn))
 			// the body must still reach Pi untouched
@@ -576,7 +581,7 @@ func TestRequestLogOneLinePerRequest(t *testing.T) {
 			l := lines[0]
 			wantKeys(t, l)
 			if l["status"] != float64(tc.status) || l["session_id"] != "s1" || l["last_role"] != "tool" ||
-				l["model"] != modelByTier["easy"] {
+				l["model"] != modelByTier[tierFollow] {
 				t.Errorf("unexpected line: %v", l)
 			}
 			if l["generation_id"] != tc.wantID || l["prompt_tokens"] != tc.wantPrompt {
@@ -599,7 +604,7 @@ func TestRequestLogOneLinePerRequest(t *testing.T) {
 // A request that never reaches OpenRouter (rejected) is not logged;
 // one where OpenRouter is unreachable is, with status null.
 func TestRequestLogOnlyForwardedRequests(t *testing.T) {
-	p, _, _ := newTestProxy(t, modeSticky, ansEasy)
+	p, _, _ := newTestProxy(t, modeSticky, ansFollow)
 	send(t, p, "", bodyWith(msgsFirst)) // rejected: no session id
 	if n := len(logLines(t, p)); n != 0 {
 		t.Fatalf("rejected request logged %d lines", n)
@@ -615,7 +620,7 @@ func TestRequestLogOnlyForwardedRequests(t *testing.T) {
 
 // turn counts 1, 2, 3 within a session and restarts for a new one.
 func TestRequestLogTurnCounter(t *testing.T) {
-	p, _, _ := newTestProxy(t, modeSticky, ansEasy)
+	p, _, _ := newTestProxy(t, modeSticky, ansFollow)
 	for _, s := range []string{"A", "A", "B", "A"} {
 		send(t, p, s, bodyWith(msgsFirst))
 	}
@@ -661,7 +666,7 @@ func TestRequestLogMissingIsNullNotZero(t *testing.T) {
 	for _, tc := range cases {
 		for _, ctype := range []string{"application/json", "text/event-stream"} {
 			t.Run(tc.name+"/"+ctype, func(t *testing.T) {
-				p, _, up := newTestProxy(t, modeSticky, ansEasy)
+				p, _, up := newTestProxy(t, modeSticky, ansFollow)
 				up.ctype, up.reply = ctype, tc.reply
 				if ctype == "text/event-stream" {
 					up.reply = "data: " + tc.reply + "\n\ndata: [DONE]\n\n"
@@ -686,7 +691,7 @@ func TestRequestLogNoSecrets(t *testing.T) {
 	log.SetOutput(&out)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
-	p, jev, up := newTestProxy(t, modeAdaptive, ansEasy)
+	p, jev, up := newTestProxy(t, modeAdaptive, ansFollow)
 	p.classify = func(ctx context.Context, task string) (jevAnswer, error) {
 		_ = jevKey // like main.go: the key lives in the closure only, never in a log call
 		return jev.classify(ctx, task)
@@ -714,7 +719,8 @@ func TestRequestLogNoSecrets(t *testing.T) {
 
 // ---------- routing decisions in the log ----------
 
-var jevKeys = []string{"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms"}
+var jevKeys = []string{"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms",
+	"jev_probabilities"}
 
 // wantJevNull asserts every jev_* key is PRESENT and null.
 func wantJevNull(t *testing.T, l map[string]any) {
@@ -737,14 +743,14 @@ func userMsg(t *testing.T, text string) string {
 }
 
 func TestLogRuleAdaptiveTierThenToolCall(t *testing.T) {
-	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	p, _, _ := newTestProxy(t, modeAdaptive, ansFollow)
 	send(t, p, "s1", bodyWith(msgsFirst))
 	send(t, p, "s1", bodyWith(msgsToolTurn))
 	lines := logLines(t, p)
 
 	l := lines[0]
 	if l["rule"] != "tier" || l["jev_state"] != "fix typo" || l["jev_state_full_length"] != float64(8) ||
-		l["jev_choice"] != "easy" || l["jev_confidence"] != 0.99 {
+		l["jev_choice"] != "follow" || l["jev_confidence"] != 0.99 {
 		t.Errorf("tier line wrong: %v", l)
 	}
 	if ms, ok := l["jev_latency_ms"].(float64); !ok || ms < 0 {
@@ -757,7 +763,7 @@ func TestLogRuleAdaptiveTierThenToolCall(t *testing.T) {
 }
 
 func TestLogRuleStickyReuse(t *testing.T) {
-	p, _, _ := newTestProxy(t, modeSticky, ansEasy, ansComplex)
+	p, _, _ := newTestProxy(t, modeSticky, ansFollow, ansThink)
 	send(t, p, "s1", bodyWith(msgsFirst))
 	send(t, p, "s1", bodyWith(msgsFollowUp)) // new user message, but sticky
 	l := logLines(t, p)[1]
@@ -772,15 +778,15 @@ func TestLogRuleFallbacks(t *testing.T) {
 		name, rule string
 		answer     jevAnswer
 	}{
-		{"low confidence", "low_confidence_fallback", jevAnswer{"complex", 0.50}},
-		{"unknown tier", "unknown_tier", jevAnswer{"galaxy-brain", 0.99}},
+		{"low confidence", "low_confidence_fallback", ans(tierThink, 0.50)},
+		{"unknown tier", "unknown_tier", ans("galaxy-brain", 0.99)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _, up := newTestProxy(t, modeSticky, tc.answer)
 			send(t, p, "s1", bodyWith(msgsFirst))
 			l := logLines(t, p)[0]
-			if l["rule"] != tc.rule || l["model"] != defaultModel || up.models()[0] != defaultModel {
+			if l["rule"] != tc.rule || l["model"] != modelByTier[tierBuild] || up.models()[0] != modelByTier[tierBuild] {
 				t.Errorf("rule=%v model=%v upstream=%v", l["rule"], l["model"], up.models())
 			}
 			if l["jev_choice"] != tc.answer.Choice {
@@ -798,7 +804,7 @@ func TestLogJevStateTruncation(t *testing.T) {
 		wantRune int
 		wantFull float64
 	}{{long, 500, 600}, {short, 13, 13}} {
-		p, jev, _ := newTestProxy(t, modeAdaptive, ansEasy)
+		p, jev, _ := newTestProxy(t, modeAdaptive, ansFollow)
 		send(t, p, "s1", bodyWith(userMsg(t, tc.text)))
 		l := logLines(t, p)[0]
 		got := l["jev_state"].(string)
@@ -820,7 +826,7 @@ func TestLogJevStateTruncation(t *testing.T) {
 
 func TestLogSwitchTracking(t *testing.T) {
 	// adaptive + user turns: each request is classified, so answers pick the model
-	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy, ansEasy, ansComplex, ansComplex, ansEasy)
+	p, _, _ := newTestProxy(t, modeAdaptive, ansFollow, ansFollow, ansThink, ansThink, ansFollow)
 	for i := 0; i < 5; i++ {
 		send(t, p, "A", bodyWith(msgsFollowUp))
 	}
@@ -832,7 +838,7 @@ func TestLogSwitchTracking(t *testing.T) {
 			t.Errorf("request %d: switched=%v since=%v, want %v/%v", i, l["switched"], l["turns_since_switch"], wantSwitched[i], wantSince[i])
 		}
 	}
-	// a new session starts over (the fake JEV repeats its last answer: easy)
+	// a new session starts over (the fake JEV repeats its last answer: follow)
 	send(t, p, "B", bodyWith(msgsFirst))
 	last := logLines(t, p)[5]
 	if last["switched"] != false || last["turns_since_switch"] != nil {
@@ -892,7 +898,7 @@ func wantField(t *testing.T, line map[string]any, key string, want any) {
 // logContext forwards one conversation and returns its log line.
 func logContext(t *testing.T, messages string) map[string]any {
 	t.Helper()
-	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	p, _, _ := newTestProxy(t, modeAdaptive, ansFollow)
 	if rec := send(t, p, "s1", bodyWith(messages)); rec.Code != http.StatusOK {
 		t.Fatalf("status %d, body %q", rec.Code, rec.Body)
 	}
@@ -1035,19 +1041,19 @@ func TestContextLoggingDoesNotChangeRouting(t *testing.T) {
 		wantTasks []string
 	}{
 		{modeAdaptive, []want{
-			{modelByTier["easy"], "tier"},
-			{modelByTier["easy"], "reuse_on_tool_call"},
-			{modelByTier["complex"], "tier"},
+			{modelByTier[tierFollow], "tier"},
+			{modelByTier[tierFollow], "reuse_on_tool_call"},
+			{modelByTier[tierThink], "tier"},
 		}, []string{"fix typo", "rewrite everything"}},
 		{modeSticky, []want{
-			{modelByTier["easy"], "tier"},
-			{modelByTier["easy"], "reuse_on_tool_call"},
-			{modelByTier["easy"], "reuse_sticky"},
+			{modelByTier[tierFollow], "tier"},
+			{modelByTier[tierFollow], "reuse_on_tool_call"},
+			{modelByTier[tierFollow], "reuse_sticky"},
 		}, []string{"fix typo"}},
 	}
 	for _, tc := range cases {
 		t.Run(string(tc.mode), func(t *testing.T) {
-			p, jev, up := newTestProxy(t, tc.mode, ansEasy, ansComplex)
+			p, jev, up := newTestProxy(t, tc.mode, ansFollow, ansThink)
 			for _, m := range []string{msgsFirst, msgsToolTurn, msgsFollowUp} {
 				send(t, p, "s1", bodyWith(m))
 			}
@@ -1066,7 +1072,7 @@ func TestContextLoggingDoesNotChangeRouting(t *testing.T) {
 
 // g: the keys are there on every line (reuse turns too), null when absent.
 func TestLogContextKeysAlwaysPresent(t *testing.T) {
-	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	p, _, _ := newTestProxy(t, modeAdaptive, ansFollow)
 	send(t, p, "s1", bodyWith(msgsFirst))
 	send(t, p, "s1", bodyWith(msgsToolTurn))
 	// a known session may send a history with no user message at all

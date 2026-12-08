@@ -36,7 +36,7 @@ func recordedFiles(t *testing.T, dir string) map[string]string {
 // still Pi's), and no trace of the Authorization header.
 func TestRecordRequestBodies(t *testing.T) {
 	const secret = "sk-or-TEST-SECRET-123"
-	p, _, up := newTestProxy(t, modeAdaptive, ansEasy)
+	p, _, up := newTestProxy(t, modeAdaptive, ansFollow)
 	dir := t.TempDir()
 	p.recorder = &requestRecorder{dir: dir}
 
@@ -74,7 +74,7 @@ func TestRecordRequestBodies(t *testing.T) {
 
 // A request that was forwarded but got no answer is logged, so it is recorded too.
 func TestRecordUpstreamUnreachable(t *testing.T) {
-	p, _, _ := newTestProxy(t, modeAdaptive, ansEasy)
+	p, _, _ := newTestProxy(t, modeAdaptive, ansFollow)
 	p.upstream = "http://127.0.0.1:1"
 	dir := t.TempDir()
 	p.recorder = &requestRecorder{dir: dir}

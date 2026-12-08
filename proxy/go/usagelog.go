@@ -37,9 +37,11 @@ type logRecord struct {
 	JevChoice          *string  `json:"jev_choice"`
 	JevConfidence      *float64 `json:"jev_confidence"`
 	JevLatencyMs       *int64   `json:"jev_latency_ms"`
-	Rule               string   `json:"rule"`
-	Switched           bool     `json:"switched"`
-	TurnsSinceSwitch   *int     `json:"turns_since_switch"`
+	// a nil map is written as null
+	JevProbabilities map[string]float64 `json:"jev_probabilities"`
+	Rule             string             `json:"rule"`
+	Switched         bool               `json:"switched"`
+	TurnsSinceSwitch *int               `json:"turns_since_switch"`
 
 	// Conversation context, set on every line; null when there is no text.
 	TaskGoal     *string `json:"task_goal"`     // first user message of the session

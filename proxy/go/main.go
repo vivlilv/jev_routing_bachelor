@@ -74,6 +74,7 @@ type jevLog struct {
 	choice  *string
 	conf    *float64
 	ms      *int64
+	probs   map[string]float64
 }
 
 func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
@@ -143,7 +144,8 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		model, rule = selectModelRule(answer)
 		state, full := truncateChars(task, jevStateMaxChars)
-		jev = jevLog{state: &state, fullLen: &full, choice: &answer.Choice, conf: &answer.Confidence, ms: &jevMs}
+		jev = jevLog{state: &state, fullLen: &full, choice: &answer.Choice, conf: &answer.Confidence, ms: &jevMs,
+			probs: answer.Probabilities}
 		p.store.set(sessionID, model)
 		log.Printf("session=%s mode=%s CLASSIFY tier=%q conf=%.2f -> %s",
 			sessionID, p.mode, answer.Choice, answer.Confidence, model)
@@ -198,6 +200,7 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	}
 	rec.JevState, rec.JevStateFullLength, rec.JevChoice = jev.state, jev.fullLen, jev.choice
 	rec.JevConfidence, rec.JevLatencyMs = jev.conf, jev.ms
+	rec.JevProbabilities = jev.probs
 	rec.Rule = rule
 	rec.TaskGoal, rec.UserMessage, rec.LastResponse = conversationContext(messages)
 	rec.Switched, rec.TurnsSinceSwitch = p.store.recordForward(sessionID, model)

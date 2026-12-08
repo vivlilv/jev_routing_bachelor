@@ -237,6 +237,9 @@ Branch `dev`:
 - `083165f` `capture.go` excluded from the package build
 - `ee6d801` task goal, user message and last response in the log
 - `d83f0eb` request recording for benchmark replay; scenarios in `bench/scenarios/`
+- `ab0cf72` design session written down; `capture.go` deleted
+- JEV routing v1, milestone 1: `follow` / `build` / `think` question, Luna / Terra / Sol tier map,
+  JEV probabilities in the log (`jev_probabilities`)
 
 Elsewhere:
 
