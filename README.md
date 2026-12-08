@@ -270,3 +270,16 @@ sessionID ─┬─ task 1 ─┬─ generationID (model, tokens, cost)
 **Why log and look up later instead of computing cost in the proxy:** the proxy
 stays a thin pass-through, and the raw log can be re-analysed when the thesis
 questions change.
+
+## 2026-12-08 — Fixed-model mode for single-model benchmark arms
+
+`-mode=fixed -tier luna|terra|sol` sends every request to that tier's model and
+never calls JEV. The log says `rule: "fixed"`; `trigger` and every `jev_*` field
+are null. [`TestFixedMode`] `-mode=fixed` without a known `-tier`, or `-tier` with
+another mode, stops the proxy at start. [`TestFixedTierFlag`] Outside fixed mode
+the proxy also refuses to start without `jev_api_key`; `-preflight` runs these
+checks, prints `ok` and exits, so `bench/run.sh` can fail before a batch starts.
+
+**Why:** the Luna-only, Terra-only and Sol-only arms need the same proxy, log and
+recording as the JEV arm, so the only difference between arms is the routing.
+Pointing Pi straight at OpenRouter would give no log in the same format.

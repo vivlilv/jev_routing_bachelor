@@ -31,6 +31,7 @@ const (
 	// JEV was not asked
 	ruleReuseOnToolCall = "reuse_on_tool_call"
 	ruleReuseSticky     = "reuse_sticky"
+	ruleFixed           = "fixed" // -mode=fixed: the tier came from -tier
 )
 
 var tierRank = map[string]int{tierFollow: 0, tierBuild: 1, tierThink: 2}

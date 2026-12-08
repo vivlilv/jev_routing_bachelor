@@ -22,7 +22,8 @@ import (
 // outside world (classify, upstream, client) are injected so tests can swap in fakes.
 type proxy struct {
 	mode     routingMode
-	lease    int // ask JEV again after this many tool rounds; 0 = off
+	lease    int    // ask JEV again after this many tool rounds; 0 = off
+	tier     string // fixed mode only: the tier every request goes to
 	store    *sessionStore
 	classify func(ctx context.Context, task string) (jevAnswer, error)
 	upstream string // OpenRouter chat completions URL
@@ -32,7 +33,9 @@ type proxy struct {
 }
 
 func main() {
-	mode := flag.String("mode", "adaptive", "routing mode: sticky | adaptive")
+	mode := flag.String("mode", "adaptive", "routing mode: sticky | adaptive | fixed")
+	tierName := flag.String("tier", "", "fixed mode: luna | terra | sol (the model for every request)")
+	preflight := flag.Bool("preflight", false, "check the flags and jev_api_key, print ok, and exit (for bench/run.sh)")
 	logPath := flag.String("log", "requests.jsonl", "per-request usage log (JSON Lines, appended)")
 	recordDir := flag.String("record", "", "also save each forwarded request body under this folder (off when empty)")
 	lease := flag.Int("lease", 8, "adaptive mode: ask JEV again after this many tool rounds (0 = off)")
@@ -40,21 +43,31 @@ func main() {
 	if *lease < 0 {
 		log.Fatalf("-lease must be 0 or more, got %d", *lease)
 	}
-	if *mode != string(modeSticky) && *mode != string(modeAdaptive) {
-		log.Fatalf("unknown -mode %q", *mode)
+	tier, err := fixedTier(routingMode(*mode), *tierName)
+	if err != nil {
+		log.Fatal(err)
 	}
+	// relative to the working folder: run the proxy from proxy/go
 	if err := godotenv.Load("../../.env"); err != nil {
 		log.Fatal(err)
+	}
+	jevKey := os.Getenv("jev_api_key")
+	if jevKey == "" && routingMode(*mode) != modeFixed {
+		log.Fatal("jev_api_key is not set (environment or ../../.env, relative to the working folder; run from proxy/go)")
+	}
+	if *preflight {
+		fmt.Println("ok")
+		return
 	}
 
 	reqLog, err := openRequestLog(*logPath)
 	if err != nil {
 		log.Fatal(err)
 	}
-	jevKey := os.Getenv("jev_api_key")
 	p := &proxy{
 		mode:  routingMode(*mode),
 		lease: *lease,
+		tier:  tier,
 		store: newSessionStore(),
 		// closure captures jevKey, so the handler never sees the key
 		classify: func(ctx context.Context, task string) (jevAnswer, error) {
@@ -69,11 +82,33 @@ func main() {
 		log.Printf("recording request bodies (they contain your prompts) to %s", *recordDir)
 	}
 	http.HandleFunc("/v1/chat/completions", p.handle)
-	log.Printf("routing mode: %s, request log: %s", p.mode, *logPath)
+	log.Printf("routing mode: %s %s, request log: %s", p.mode, *tierName, *logPath)
 	if err := http.ListenAndServe("127.0.0.1:9999", nil); err != nil {
 		log.Fatal(err)
 		os.Exit(1)
 	}
+}
+
+// tierByName maps the -tier flag to a tier label.
+var tierByName = map[string]string{"luna": tierFollow, "terra": tierBuild, "sol": tierThink}
+
+// fixedTier checks -mode and -tier together: fixed needs a tier, the other
+// modes must not get one. It returns the tier label ("" outside fixed mode).
+func fixedTier(mode routingMode, name string) (string, error) {
+	switch mode {
+	case modeFixed:
+		tier, ok := tierByName[name]
+		if !ok {
+			return "", fmt.Errorf("-mode=fixed needs -tier luna|terra|sol, got %q", name)
+		}
+		return tier, nil
+	case modeSticky, modeAdaptive:
+		if name != "" {
+			return "", fmt.Errorf("-tier is only for -mode=fixed")
+		}
+		return "", nil
+	}
+	return "", fmt.Errorf("unknown -mode %q", mode)
 }
 
 // The most of a new message that the message-only judge is sent, in characters.
@@ -148,7 +183,12 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	var jev jevLog // stays zero (all nil) when JEV is not called
 
 	trigger, failure := p.trigger(sessionID, known, messages)
-	if trigger != "" {
+	if p.mode == modeFixed {
+		next = route{tier: p.tier}
+		rule = ruleFixed
+		p.store.set(sessionID, next)
+		log.Printf("session=%s mode=%s FIXED -> %s", sessionID, p.mode, modelByTier[next.tier])
+	} else if trigger != "" {
 		// a new task must have text to judge; mid tool loop the history is enough
 		if (trigger == triggerFirstRequest || trigger == triggerUserMessage) && lastUserTask(messages) == "" {
 			http.Error(w, "no user message found", http.StatusBadRequest)
@@ -317,6 +357,9 @@ const (
 // trigger says whether this request asks JEV ("" = no). failure is set only for
 // a tool error. It also counts tool rounds for the lease.
 func (p *proxy) trigger(sessionID string, known bool, messages []chatMessage) (string, *toolFailure) {
+	if p.mode == modeFixed {
+		return "", nil // fixed never asks
+	}
 	if !known {
 		return triggerFirstRequest, nil
 	}

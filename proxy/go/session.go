@@ -7,6 +7,7 @@ type routingMode string
 const (
 	modeSticky   routingMode = "sticky"
 	modeAdaptive routingMode = "adaptive"
+	modeFixed    routingMode = "fixed" // one tier for every request, JEV never asked
 )
 
 // route is what the proxy remembers about where a session is (RAM only).
