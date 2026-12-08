@@ -19,7 +19,10 @@ func TestDecide(t *testing.T) {
 	}{
 		{"up at the bar", tierBuild, ans(tierThink, upBar), nil, false, tierThink, ruleSwitchUp},
 		{"up from luna", tierFollow, ans(tierBuild, 0.7), nil, false, tierBuild, ruleSwitchUp},
-		{"up after a tool error", tierBuild, ans(tierThink, 0.9), nil, true, tierThink, ruleSwitchUp},
+		{"no up after an error", tierBuild, ans(tierThink, 0.9), nil, true, tierBuild, ruleNoUpAfterError},
+		{"no up from luna after an error", tierFollow, ans(tierThink, 0.9), nil, true, tierFollow, ruleNoUpAfterError},
+		{"unsure higher after an error", tierFollow, ans(tierThink, 0.4), nil, true, tierFollow, ruleNoUpAfterError},
+		{"higher after an error, no tier", "", ans(tierThink, 0.9), nil, true, tierBuild, ruleUnsureDefaultTerra},
 		{"down at the bar", tierThink, ans(tierFollow, downBar), nil, false, tierFollow, ruleSwitchDown},
 		{"no down after an error", tierThink, ans(tierFollow, 0.99), nil, true, tierThink, ruleNoDownAfterError},
 		{"unsure lower after an error", tierThink, ans(tierBuild, 0.4), nil, true, tierThink, ruleNoDownAfterError},
@@ -30,9 +33,9 @@ func TestDecide(t *testing.T) {
 		{"below down bar on sol", tierThink, ans(tierBuild, 0.79), nil, false, tierThink, ruleUnsureStay},
 		{"unknown label on terra", tierBuild, ans("galaxy", 0.99), nil, false, tierBuild, ruleUnsureStay},
 		{"jev failed on sol", tierThink, jevAnswer{}, failed, false, tierThink, ruleUnsureStay},
-		{"below up bar on luna", tierFollow, ans(tierThink, 0.5), nil, false, tierBuild, ruleUnsureLunaToTerra},
-		{"jev failed on luna", tierFollow, jevAnswer{}, failed, true, tierBuild, ruleUnsureLunaToTerra},
-		{"unknown label on luna", tierFollow, ans("galaxy", 0.99), nil, false, tierBuild, ruleUnsureLunaToTerra},
+		{"below up bar on luna", tierFollow, ans(tierThink, 0.5), nil, false, tierFollow, ruleUnsureStay},
+		{"jev failed on luna", tierFollow, jevAnswer{}, failed, true, tierFollow, ruleUnsureStay},
+		{"unknown label on luna", tierFollow, ans("galaxy", 0.99), nil, false, tierFollow, ruleUnsureStay},
 		{"jev failed, no tier", "", jevAnswer{}, failed, false, tierBuild, ruleUnsureDefaultTerra},
 		{"unsure think, no tier", "", ans(tierThink, 0.5), nil, false, tierBuild, ruleUnsureDefaultTerra},
 		{"unsure follow, no tier", "", ans(tierFollow, 0.7), nil, false, tierBuild, ruleUnsureDefaultTerra},
@@ -56,21 +59,19 @@ func TestDecide(t *testing.T) {
 	}
 }
 
-// Luna -> Terra records "medium" until the tier changes; the body is untouched.
-func TestEffortIntent(t *testing.T) {
-	p, _, up := newTestProxy(t, modeAdaptive,
-		ansFollow, ans(tierThink, 0.5), ans(tierBuild, 0.9), ansThink)
-	// four requests ask JEV (the tool turn doesn't)
-	for _, m := range []string{msgsFirst, msgsFollowUp, msgsToolTurn, msgsFollowUp, msgsFollowUp} {
-		send(t, p, "s1", bodyWith(m))
-	}
-	want := []any{nil, "medium", "medium", "medium", nil}
+// No rule sets an effort now: the key stays in the log as null, and the request
+// body gets no "reasoning".
+func TestEffortIntentIsNull(t *testing.T) {
+	p, _, up := newTestProxy(t, modeAdaptive, ansFollow, ans(tierThink, 0.5))
+	send(t, p, "s1", bodyWith(msgsFirst))
+	send(t, p, "s1", bodyWith(msgsFollowUp)) // unsure on Luna
 	for i, l := range logLines(t, p) {
-		if got, ok := l["effort_intent"]; !ok || got != want[i] {
-			t.Errorf("request %d: effort_intent = %v, want %v", i, got, want[i])
-		}
+		wantField(t, l, "effort_intent", nil)
 		if _, sent := up.requests[i].body["reasoning"]; sent {
 			t.Errorf("request %d: reasoning was written into the body", i)
 		}
+	}
+	if got := up.models()[1]; got != modelByTier[tierFollow] {
+		t.Errorf("unsure on Luna routed to %q, want Luna", got)
 	}
 }

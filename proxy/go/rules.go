@@ -14,8 +14,8 @@ const (
 	ruleSwitchDown         = "switch_down"
 	ruleStay               = "stay"
 	ruleNoDownAfterError   = "no_down_after_error"
+	ruleNoUpAfterError     = "no_up_after_error"
 	ruleUnsureStay         = "unsure_stay"
-	ruleUnsureLunaToTerra  = "unsure_luna_to_terra"
 	ruleUnsureDefaultTerra = "unsure_default_terra"
 
 	// JEV was not asked
@@ -23,12 +23,11 @@ const (
 	ruleReuseSticky     = "reuse_sticky"
 )
 
-const effortMedium = "medium"
-
 var tierRank = map[string]int{tierFollow: 0, tierBuild: 1, tierThink: 2}
 
 // decide is the rule table. current is the session's tier, "" if it has none yet;
-// a session without one is judged as if it were on Terra (build).
+// a session without one is judged as if it were on Terra (build). A tool error
+// never moves a session: it blocks a step up and a step down.
 func decide(answer jevAnswer, jevErr error, current string, afterToolError bool) (tier, rule string) {
 	base := current
 	if base == "" {
@@ -42,6 +41,11 @@ func decide(answer jevAnswer, jevErr error, current string, afterToolError bool)
 		switch {
 		case rank == tierRank[base]:
 			return base, ruleStay
+		case rank > tierRank[base] && afterToolError:
+			if current != "" {
+				return current, ruleNoUpAfterError
+			}
+			// no model yet: fall out of the switch to the unsure row
 		case rank > tierRank[base] && top >= upBar:
 			return answer.Choice, ruleSwitchUp
 		case rank < tierRank[base] && afterToolError:
@@ -50,24 +54,9 @@ func decide(answer jevAnswer, jevErr error, current string, afterToolError bool)
 			return answer.Choice, ruleSwitchDown
 		}
 	}
-	// unsure: below the bar, unknown label, or JEV failed
-	switch current {
-	case "":
+	// unsure: below the bar, unknown label, or JEV failed. Don't switch.
+	if current == "" {
 		return tierBuild, ruleUnsureDefaultTerra
-	case tierFollow:
-		return tierBuild, ruleUnsureLunaToTerra
 	}
 	return current, ruleUnsureStay
-}
-
-// nextEffort is the effort we MEAN to use (logged only: the request body is not
-// changed yet). It is set by Luna -> Terra and kept until the tier changes.
-func nextEffort(before route, tier, rule string) string {
-	switch {
-	case rule == ruleUnsureLunaToTerra:
-		return effortMedium
-	case tier == before.tier:
-		return before.effort
-	}
-	return ""
 }

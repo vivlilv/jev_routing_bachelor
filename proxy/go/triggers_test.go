@@ -83,7 +83,7 @@ func TestTriggers(t *testing.T) {
 	}
 }
 
-// After a tool error JEV sees the error, may move the session up, never down.
+// After a tool error JEV sees the error, but the session moves neither up nor down.
 func TestToolErrorRouting(t *testing.T) {
 	p, jev, up := newTestProxy(t, modeAdaptive, ansThink, ansFollow, ansFollow)
 	send(t, p, "s1", bodyWith(conv(t, user("plan it"))))

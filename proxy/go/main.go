@@ -156,7 +156,6 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 			jev.choice, jev.conf, jev.probs = &answer.Choice, &answer.Confidence, answer.Probabilities
 		}
 		next.tier, rule = decide(answer, err, current.tier, trigger == triggerToolError)
-		next.effort = nextEffort(current, next.tier, rule)
 		next.rounds = 0 // any JEV call restarts the lease
 		p.store.set(sessionID, next)
 		log.Printf("session=%s mode=%s CLASSIFY trigger=%s choice=%q top=%.2f rule=%s -> %s",
@@ -215,7 +214,6 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	rec.JevConfidence, rec.JevLatencyMs = jev.conf, jev.ms
 	rec.JevProbabilities = jev.probs
 	rec.Rule = rule
-	rec.EffortIntent = optional(next.effort)
 	rec.Trigger = optional(trigger)
 	rec.TaskGoal, rec.UserMessage, rec.LastResponse = conversationContext(messages)
 	rec.Switched, rec.TurnsSinceSwitch = p.store.recordForward(sessionID, model)

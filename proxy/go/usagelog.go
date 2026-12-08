@@ -42,7 +42,7 @@ type logRecord struct {
 	Rule             string             `json:"rule"`
 	Switched         bool               `json:"switched"`
 	TurnsSinceSwitch *int               `json:"turns_since_switch"`
-	EffortIntent     *string            `json:"effort_intent"` // intended only; not sent upstream
+	EffortIntent     *string            `json:"effort_intent"` // always null: no rule sets an effort yet
 	// why JEV was asked; null when it was not
 	Trigger *string `json:"trigger"`
 

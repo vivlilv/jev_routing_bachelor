@@ -12,7 +12,6 @@ const (
 // route is what the proxy remembers about where a session is (RAM only).
 type route struct {
 	tier   string // follow | build | think
-	effort string // intended reasoning effort, "" = none
 	rounds int    // tool rounds since the last JEV call (the lease counter)
 }
 
