@@ -45,6 +45,12 @@ type logRecord struct {
 	EffortIntent     *string            `json:"effort_intent"` // always null: no rule sets an effort yet
 	// why JEV was asked; null when it was not
 	Trigger *string `json:"trigger"`
+	// On a user message JEV is asked twice. The jev_* fields above stay the
+	// dossier call; these are the call that saw only the message (null on other triggers).
+	JevSource               *string            `json:"jev_source"` // message | dossier
+	JevMessageChoice        *string            `json:"jev_message_choice"`
+	JevMessageProbabilities map[string]float64 `json:"jev_message_probabilities"`
+	JevMessageWords         *int               `json:"jev_message_words"`
 
 	// Conversation context, set on every line; null when there is no text.
 	TaskGoal     *string `json:"task_goal"`     // first user message of the session

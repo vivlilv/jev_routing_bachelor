@@ -8,6 +8,16 @@ const (
 	downBar = 0.8
 )
 
+// A message shorter than this many words is not judged on its own ("yes, do it"
+// means nothing without the history). PLACEHOLDER, tuned like the bars.
+const minWordsAlone = 8
+
+// Whose answer was used; written to the request log's "jev_source" field.
+const (
+	sourceMessage = "message" // judge A: the new message alone
+	sourceDossier = "dossier" // judge B
+)
+
 // Why a model was picked; written to the request log's "rule" field.
 const (
 	ruleSwitchUp           = "switch_up"
@@ -59,4 +69,21 @@ func decide(answer jevAnswer, jevErr error, current string, afterToolError bool)
 		return tierBuild, ruleUnsureDefaultTerra
 	}
 	return current, ruleUnsureStay
+}
+
+// referee picks between the two judges of a new user message. a saw only the
+// message, b saw the dossier; words is the message's length.
+func referee(a jevAnswer, aErr error, b jevAnswer, bErr error, words int, current string, afterToolError bool) (tier, rule, source string) {
+	if words >= minWordsAlone && aErr == nil {
+		tier, rule = decide(a, aErr, current, afterToolError)
+		// decide says "stay" at any probability; for A to overrule B with it,
+		// A must be at least as sure as the up bar.
+		sureStay := rule == ruleStay && a.topProbability() >= upBar
+		if rule == ruleSwitchUp || rule == ruleSwitchDown || sureStay {
+			return tier, rule, sourceMessage
+		}
+	}
+	// B decides, which includes the unsure row when B is unsure or failed
+	tier, rule = decide(b, bErr, current, afterToolError)
+	return tier, rule, sourceDossier
 }

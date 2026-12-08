@@ -69,7 +69,11 @@ func TestTriggers(t *testing.T) {
 				send(t, p, "s1", bodyWith(m))
 			}
 			for _, w := range tc.want {
-				if w != nil {
+				switch w {
+				case nil:
+				case "user_message":
+					asked += 2 // two judges
+				default:
 					asked++
 				}
 			}

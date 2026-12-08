@@ -208,7 +208,7 @@ func TestRouting(t *testing.T) {
 				{"s1", msgsFirst, modelByTier[tierFollow]},
 				{"s1", msgsFollowUp, modelByTier[tierThink]},
 			},
-			wantCalls: 2,
+			wantCalls: 3, // first request 1, user message 2
 		},
 		{
 			name:    "tool turn reuses the stored model",
@@ -268,8 +268,12 @@ func TestClassifierGetsDossier(t *testing.T) {
 		"User messages (newest first):\n- fix typo",
 		"User messages (newest first):\n- rewrite everything\n- fix typo\n\nLast answer (start … end):\ndone",
 	}
-	if !reflect.DeepEqual(jev.tasks, want) {
-		t.Errorf("JEV states = %q, want %q", jev.tasks, want)
+	messages, dossiers := split(jev.tasks)
+	if !reflect.DeepEqual(dossiers, want) {
+		t.Errorf("dossiers = %q, want %q", dossiers, want)
+	}
+	if !reflect.DeepEqual(messages, []string{"rewrite everything"}) {
+		t.Errorf("message-only states = %q", messages)
 	}
 }
 
@@ -430,8 +434,8 @@ func TestClassifierFailureRoutesToTerra(t *testing.T) {
 	jev.err = nil                            // JEV recovers
 	send(t, p, "s1", bodyWith(msgsFollowUp))
 
-	if jev.calls() != 2 {
-		t.Errorf("JEV calls = %d, want 2", jev.calls())
+	if jev.calls() != 3 {
+		t.Errorf("JEV calls = %d, want 3", jev.calls())
 	}
 	want := []string{modelByTier[tierBuild], modelByTier[tierBuild], modelByTier[tierThink]}
 	if got := up.models(); !reflect.DeepEqual(got, want) {
@@ -510,6 +514,7 @@ var logKeys = []string{"ts", "session_id", "turn", "last_role", "model", "status
 	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms",
 	"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms", "jev_probabilities",
 	"rule", "switched", "turns_since_switch", "effort_intent", "trigger",
+	"jev_source", "jev_message_choice", "jev_message_probabilities", "jev_message_words",
 	"task_goal", "user_message", "last_response"}
 
 func wantKeys(t *testing.T, line map[string]any) {
@@ -691,10 +696,12 @@ func TestRequestLogNoSecrets(t *testing.T) {
 	}
 	up.ctype, up.reply = "text/event-stream", sseWithUsage
 
-	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(bodyWith(msgsFirst)))
-	req.Header.Set("X-Session-Id", "s1")
-	req.Header.Set("Authorization", "Bearer "+apiKey)
-	p.handle(httptest.NewRecorder(), req)
+	for _, m := range []string{msgsFirst, msgsFollowUp} { // one judge, then two
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(bodyWith(m)))
+		req.Header.Set("X-Session-Id", "s1")
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		p.handle(httptest.NewRecorder(), req)
+	}
 
 	data, err := os.ReadFile(p.logger.path)
 	if err != nil || len(data) == 0 {
@@ -713,7 +720,7 @@ func TestRequestLogNoSecrets(t *testing.T) {
 // ---------- routing decisions in the log ----------
 
 var jevKeys = []string{"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms",
-	"jev_probabilities"}
+	"jev_probabilities", "jev_source", "jev_message_choice", "jev_message_probabilities", "jev_message_words"}
 
 // wantJevNull asserts every jev_* key is PRESENT and null.
 func wantJevNull(t *testing.T, l map[string]any) {
@@ -807,8 +814,10 @@ func TestLogJevStateIsWholeDossier(t *testing.T) {
 
 func TestLogSwitchTracking(t *testing.T) {
 	// adaptive + user turns: each request is classified, so answers pick the model
-	p, _, _ := newTestProxy(t, modeAdaptive, ansFollow, ansFollow, ansThink, ansThink, ansFollow)
-	for i := 0; i < 5; i++ {
+	p, jev, _ := newTestProxy(t, modeAdaptive, ansFollow)
+	// set the answer before each request: both judges of that request give it
+	for _, a := range []jevAnswer{ansFollow, ansFollow, ansThink, ansThink, ansFollow} {
+		jev.answers = []jevAnswer{a}
 		send(t, p, "A", bodyWith(msgsFollowUp))
 	}
 	wantSwitched := []bool{false, false, true, false, true}
@@ -819,7 +828,7 @@ func TestLogSwitchTracking(t *testing.T) {
 			t.Errorf("request %d: switched=%v since=%v, want %v/%v", i, l["switched"], l["turns_since_switch"], wantSwitched[i], wantSince[i])
 		}
 	}
-	// a new session starts over (the fake JEV repeats its last answer: follow)
+	// a new session starts over
 	send(t, p, "B", bodyWith(msgsFirst))
 	last := logLines(t, p)[5]
 	if last["switched"] != false || last["turns_since_switch"] != nil {
@@ -1044,12 +1053,13 @@ func TestContextLoggingDoesNotChangeRouting(t *testing.T) {
 					t.Errorf("request %d: model=%q rule=%v, want %q/%q", i, models[i], lines[i]["rule"], w.model, w.rule)
 				}
 			}
-			if len(jev.tasks) != len(tc.wantAsked) {
-				t.Fatalf("JEV states = %q", jev.tasks)
+			_, dossiers := split(jev.tasks)
+			if len(dossiers) != len(tc.wantAsked) {
+				t.Fatalf("dossiers = %q", dossiers)
 			}
 			for i, newest := range tc.wantAsked {
-				if !strings.HasPrefix(jev.tasks[i], "User messages (newest first):\n"+newest) {
-					t.Errorf("JEV state %d = %q, want newest %q", i, jev.tasks[i], newest)
+				if !strings.HasPrefix(dossiers[i], "User messages (newest first):\n"+newest) {
+					t.Errorf("dossier %d = %q, want newest %q", i, dossiers[i], newest)
 				}
 			}
 		})

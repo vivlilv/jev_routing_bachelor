@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -73,6 +76,9 @@ func main() {
 	}
 }
 
+// The most of a new message that the message-only judge is sent, in characters.
+const messageJudgeMaxChars = 4000
+
 // jevLog carries what JEV said from the routing step to the log line.
 // All nil means JEV was not called.
 type jevLog struct {
@@ -82,6 +88,11 @@ type jevLog struct {
 	conf    *float64
 	ms      *int64
 	probs   map[string]float64
+
+	source    *string
+	msgChoice *string
+	msgProbs  map[string]float64
+	words     *int
 }
 
 func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
@@ -144,22 +155,63 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		state := buildDossier(messages, failure)
+		// a new user message gets a second judge that sees only the message
+		twoJudges := trigger == triggerUserMessage
+		var answer, msgAnswer jevAnswer
+		var err, msgErr error
+		var words int
 		jevStart := time.Now()
-		answer, err := p.classify(r.Context(), state)
-		jevMs := time.Since(jevStart).Milliseconds()
+		if twoJudges {
+			full := lastUserTask(messages)
+			words = len(strings.Fields(full))
+			message, _ := truncateChars(full, messageJudgeMaxChars)
+			// "go func(){...}()" runs a function in its own goroutine (alongside
+			// this one). A WaitGroup counts them: Add says how many, each calls
+			// Done, and Wait blocks until all have. Each writes only its own variables.
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				msgAnswer, msgErr = p.classify(r.Context(), message)
+			}()
+			go func() {
+				defer wg.Done()
+				answer, err = p.classify(r.Context(), state)
+			}()
+			wg.Wait()
+		} else {
+			answer, err = p.classify(r.Context(), state)
+		}
+		jevMs := time.Since(jevStart).Milliseconds() // both calls together
 		length := utf8.RuneCountInString(state)
 		jev = jevLog{state: &state, fullLen: &length, ms: &jevMs}
+		// a failed call is not fatal: the rule table's "unsure" row picks the model
 		if err != nil {
-			// not fatal: the rule table's "unsure" row picks the model
-			log.Printf("Jev classification failed: %v", err)
+			log.Printf("Jev classification failed (dossier): %v", err)
 		} else {
 			jev.choice, jev.conf, jev.probs = &answer.Choice, &answer.Confidence, answer.Probabilities
 		}
-		next.tier, rule = decide(answer, err, current.tier, trigger == triggerToolError)
+		source := sourceDossier
+		if twoJudges {
+			jev.words = &words
+			if msgErr != nil {
+				log.Printf("Jev classification failed (message): %v", msgErr)
+			} else {
+				jev.msgChoice, jev.msgProbs = &msgAnswer.Choice, msgAnswer.Probabilities
+			}
+			next.tier, rule, source = referee(msgAnswer, msgErr, answer, err, words, current.tier, false)
+		} else {
+			next.tier, rule = decide(answer, err, current.tier, trigger == triggerToolError)
+		}
+		jev.source = &source
 		next.rounds = 0 // any JEV call restarts the lease
 		p.store.set(sessionID, next)
-		log.Printf("session=%s mode=%s CLASSIFY trigger=%s choice=%q top=%.2f rule=%s -> %s",
-			sessionID, p.mode, trigger, answer.Choice, answer.topProbability(), rule, modelByTier[next.tier])
+		messageSaid := "-" // only a user message has this judge
+		if twoJudges {
+			messageSaid = fmt.Sprintf("%q/%.2f", msgAnswer.Choice, msgAnswer.topProbability())
+		}
+		log.Printf("session=%s mode=%s CLASSIFY trigger=%s dossier=%q/%.2f message=%s source=%s rule=%s -> %s",
+			sessionID, p.mode, trigger, answer.Choice, answer.topProbability(), messageSaid, source, rule, modelByTier[next.tier])
 	} else {
 		if lastRole == "user" {
 			rule = ruleReuseSticky // only reachable in sticky mode
@@ -213,6 +265,8 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	rec.JevState, rec.JevStateFullLength, rec.JevChoice = jev.state, jev.fullLen, jev.choice
 	rec.JevConfidence, rec.JevLatencyMs = jev.conf, jev.ms
 	rec.JevProbabilities = jev.probs
+	rec.JevSource, rec.JevMessageChoice = jev.source, jev.msgChoice
+	rec.JevMessageProbabilities, rec.JevMessageWords = jev.msgProbs, jev.words
 	rec.Rule = rule
 	rec.Trigger = optional(trigger)
 	rec.TaskGoal, rec.UserMessage, rec.LastResponse = conversationContext(messages)
