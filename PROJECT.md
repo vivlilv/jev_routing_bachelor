@@ -1,6 +1,6 @@
 # PROJECT: JEV routing for Pi
 
-Decided 2026-12-08. Detailed decisions (each enforced by a test) live in `proxy/go/README.md`;
+Decided 2026-12-08. Detailed decisions (each enforced by a test) live in the root `README.md`;
 terms are in `GLOSSARY.md`.
 
 ## Vision
@@ -35,9 +35,11 @@ Pi ──full request──► Go proxy ──full request (model + effort swapp
                        │  └──────────── usage: cached tokens, cost ◄──────────┘
                        ├─ trigger? user message · tool error (read from text) · lease of N rounds used up
                        │     yes → JEV gets the dossier → follow | build | think + probabilities
+                       │           (user message: a 2nd JEV call in parallel gets the message alone)
                        │     no  → keep the current route
-                       ├─ rule table: up if top prob ≥ up bar; down if ≥ down bar and not after an error;
-                       │         unsure or JEV error → stay on Terra/Sol; on Luna or no model yet → Terra
+                       ├─ rule table: up if top prob ≥ up bar, never on a tool error;
+                       │         down if ≥ down bar and not after an error;
+                       │         unsure or JEV error → stay; no model yet → Terra
                        └─ one log line per request → jev-viz · bench
 ```
 
@@ -45,6 +47,32 @@ Pi ──full request──► Go proxy ──full request (model + effort swapp
   always gets the full, unchanged request.
 - **JEV answers, code decides.** JEV returns typed answers with probabilities; thresholds,
   gates and fallbacks are plain code that can be tested.
+
+### How a model is chosen (current, after `215f0d5`)
+
+Older decisions below show how this got here; this table is the rule as coded now.
+
+1. **No trigger** (a tool round inside the lease) → keep the model (`reuse_on_tool_call`).
+2. **Trigger → ask JEV.** On `user_message`: two calls in parallel, judge A (message only)
+   and judge B (dossier), then the referee. On `first_request`, `lease`, `tool_error`: judge B only.
+3. **Referee** (user message only): A is used if the message has ≥ 8 words and A is sure
+   enough by the table below (a "stay" from A also needs ≥ 0.6); otherwise B; if neither is
+   sure, the unsure row.
+4. **Rule table**, on the top probability of the answer used:
+
+   | JEV says | Condition | Result | `rule` |
+   |---|---|---|---|
+   | same tier | B: anything; A: top ≥ 0.6 | stay | `stay` |
+   | higher tier | top ≥ 0.6, not a tool error | switch up | `switch_up` |
+   | higher tier | tool error | stay | `no_up_after_error` |
+   | lower tier | top ≥ 0.8, not a tool error | switch down | `switch_down` |
+   | lower tier | tool error | stay | `no_down_after_error` |
+   | anything | below the bar, or JEV failed | stay; no model yet → Terra | `unsure_stay` / `unsure_default_terra` |
+
+   A session with no model yet is judged as if it were on Terra.
+5. **Logged:** `trigger`, `rule`, `jev_source` (`message` / `dossier`), both judges' answers.
+   `jev_source: dossier` also appears when neither judge was sure or both failed; `rule`
+   tells those apart.
 
 ### Tiers
 
@@ -71,13 +99,13 @@ Sol 2.00 / 0.10 / 10.00. A provider may charge differently.
 | JEV question | Next piece of work → `follow` / `build` / `think` with neutral descriptions | Done (not yet run against real JEV) |
 | JEV dossier | Last 3 user messages, start + last ~500 chars of last answer, last 8 tool names, error tail | Done (not yet run against real JEV) |
 | Re-evaluation triggers | User message, tool error (text rule), lease of N rounds (setting, 0 = off) | Done (not yet run against real JEV) |
-| Rule table | Up/down bars on top probability; unsure → stay on Terra/Sol, Luna → Terra | Done (not yet run against real JEV) |
+| Rule table | Up/down bars on top probability; tool errors never up; unsure → stay (no model yet → Terra); two judges on a user message | Done (not yet run against real JEV) |
 | Reasoning effort | Same model, effort set by code rules, as its own benchmark arm | To do; first verify that changing effort keeps the cache warm |
 | `session_id` passthrough | Keeps requests on the provider that holds the cache | To do |
 | Request log | Usage, routing decision, context fields per request | Done |
 | jev-viz | Per-request ledger: rule, JEV confidence, cached vs full price, cost | Done (v1); tax column waits for `tax.js` |
 | Replay bench | Replays recorded sessions against JEV configs | Recording done; replay tool to do |
-| Graded live runs | Scenarios with a pass/fail check, in a sandbox | To do |
+| Graded live runs | Scenarios with a pass/fail check, in a sandbox | Launcher and checks done (`bench/run.sh`); full batch to do |
 
 ### Out of scope
 
@@ -90,8 +118,8 @@ Sol 2.00 / 0.10 / 10.00. A provider may charge differently.
   requests sticky.
 - **JEV deciding the lease length.** The lease is a code setting (0 = off), tuned in replay.
 - **JEV seeing the current model.** It would copy it; stickiness lives in code.
-- **Effort changes in the JEV arm.** Effort stays fixed there, except "Luna → Terra at mid";
-  "unsure → effort up (capped)" belongs to the effort arm, designed later.
+- **Effort changes in the JEV arm.** Effort stays fixed there; "unsure → effort up (capped)"
+  belongs to the effort arm, designed later.
 - **Switch bars that depend on chat size.** Future work, see below.
 
 ## Benchmark
@@ -140,6 +168,7 @@ switching, to compare with my JEV routing.
   **Why:** a middle default limits the damage of a wrong first guess in both directions.
 - An unsure or failed JEV stays on Terra or Sol (preferably); on Luna it goes to Terra at mid
   effort; with no model yet, Terra.
+  *Changed after the smoke test: unsure always stays; only "no model yet" goes to Terra.*
   **Why:** both of my logs show the old fallback (`defaultModel`) causing switches that threw
   away the cache.
 - JEV is asked again on a new user task, on a tool error, or after 8 tool calls.
@@ -173,6 +202,8 @@ current message, start and end of last answer").
     function, fix a bug whose cause is visible.
   - `think` (Sol): the *what* or *why* is unclear: plan or design, debug an unknown cause,
     review, weigh trade-offs, or the last step failed in a way that shows the approach is wrong.
+
+  *Replaced on 2026-12-09 by the "judgement" wording (see the decision of that date).*
 
   **Why:** "difficulty" is fuzzy (renaming 40 files is big but brainless); label names that
   are not model names survive a model swap and keep replays comparable.
@@ -210,6 +241,8 @@ current message, start and end of last answer").
 
   The bars are placeholders, picked only after the new descriptions are in code and the test
   messages are re-run.
+  *Changed after the smoke test (see the decision "after the smoke test" below): a tool error
+  never switches up, and an unsure answer on Luna stays on Luna.*
   **Why:** a wrong step down costs quality, a wrong step up only money, and the thesis is
   "save money *without losing quality*"; the 0.85 confidence bar (top prob ≈ 0.90) passed
   only 2 of 11 answers.
@@ -241,9 +274,90 @@ was suggested to me; I mainly agree and may adjust it.
   until the tier changes; each user message in the dossier keeps its first 600 characters, and
   the error tail is also capped at 4,000 characters.
 
+### 2026-12-08 (after the smoke test): two judges, tool errors never up, unsure stays
+
+Spec with pictures: `research/jev-classification-spec.pdf`.
+
+- **On a user message, JEV is asked twice in parallel:** judge A gets only the new message,
+  judge B the dossier. A wins if the message has at least 8 words and A clears the bar; else
+  B, if B clears the bar; else the unsure row. `first_request`, `lease` and `tool_error` keep
+  one dossier call.
+  **Why:** in the smoke test (`logs/v1-test.jsonl`, turn 11) the dossier, full of "read this
+  file", made JEV call a design task `follow` (0.60); the same message alone, in a new session,
+  came out `think` (1.00). Short replies ("yes, do it") still need the dossier. Both calls run
+  at once (~0.2 s) and cost almost nothing, and logging both answers lets the replay bench
+  tune the referee without calling JEV again.
+- **A tool error never switches up;** it can only block a switch down. Up-switches happen on a
+  user message or a lease.
+  **Why:** in the smoke test a `read` of a wrong path (ENOENT) sent Luna to Sol and back two
+  requests later; the detour was $0.064 of the $0.12 session to fix a folder name.
+- **Unsure always stays.** The `unsure_luna_to_terra` row and its medium effort are removed;
+  only a session with no model yet goes to Terra.
+  **Why:** the move to Terra paid the whole uncached chat (~$0.05 at 50k) exactly when JEV was
+  *not* sure it was needed. One principle everywhere: when unsure, don't switch. The
+  "lean-aware" variant (unsure but leaning up → Terra) can be compared later in replay,
+  because both answers are logged.
+- **Judge A's "stay" needs the up bar (0.6).** Staying needs no bar in the rule table, so
+  without this a shrug from A (follow 0.34 on Luna) would beat B saying think 0.99. Found by
+  the builder before coding; I approved.
+- **The 8-word cut-off and the bars are placeholders,** tuned in the replay bench.
+- **Benchmarks use a minimal Pi harness:** `--no-skills --no-mcp --no-extensions
+  --no-context-files --no-prompt-templates --no-approve`, run in a fresh `bench/setup.sh`
+  folder. The harness is held fixed, not optimized (out of scope).
+  **Why:** my everyday Pi sends ~31k tokens before the first word (50 skill descriptions,
+  extension and MCP tools), which every switch pays again; `jev-router.ts` could be a second
+  router and sub-agent reports look like user messages.
+
+### 2026-12-08 (launcher): graded runs run unattended
+
+- **Pi gets one `pi -p --session-id <uuid>` call per message,** all with the same id.
+  **Why:** checked in a spike: the proxy sees one session and turns 1..n, and a separate
+  process per message gives a real per-message timeout. (`pi -p "m1" "m2"` also works, but
+  only with one timeout for the whole scenario.)
+- **Single-model arms run through the proxy in `-mode=fixed`,** not straight to OpenRouter.
+  **Why:** every arm then has the same log, recording and Pi setup; only routing differs.
+- **Pass/fail checks are scripts next to each scenario** (`scenarios/<name>.check.sh`),
+  judgement calls listed in `bench/README.md`. Original test lines may not be changed.
+- **A run whose log has two session ids or a turn gap is flagged** in the summary: Pi did not
+  continue the session, so it can't be compared.
+
+### 2026-12-09: new follow / build / think wording (Terra takes small planning and review)
+
+- **The question is now "how much judgement does the next piece of work need?"**, and the
+  descriptions use general words (create, change, problem, plan, summarize), not only coding
+  ones, so the same labels work for writing and research too:
+  - `follow` (Luna): the next step is already clear and needs little judgement: carry out a
+    plan or instruction that was already agreed, make a small or repetitive change, look
+    something up, read or list things, run a command, report what was found.
+  - `build` (Terra): the goal is clear and the work needs real thought, but it stays
+    contained: create or change something of small to medium size, find and fix a problem in
+    a limited area, make a short plan or compare a few options, review or summarize a limited
+    piece of work.
+  - `think` (Sol): the work is open-ended, large or risky: the goal or the cause is still
+    unclear after looking, the work spans many parts or sets the direction for later work, a
+    wrong answer would be costly or hard to undo, or earlier attempts failed in a way that
+    shows the approach is wrong.
+
+  **Why:** the old `think` covered *any* planning, design or review, so small planning went
+  to Sol and Terra was never used (run `mixed-20261208-161327`: L → S → L → S). Sol should be
+  for serious scope or costly mistakes; Terra is strong enough for small and mid-size
+  planning, debugging and review.
+- **Checked before coding** with `bench/jevcheck` (12 test messages, both wordings, one
+  request each): new 10/12, old 8/12; the agreed bar was 10/12. Misses: "Outline the
+  evaluation chapter of my thesis" now goes to `build` (expected `think`); a short email goes
+  to `follow` with both wordings. Data: `bench/data/jevcheck-20261209-113756.json`.
+- **Benchmark, mixed, jev arm, 1 repeat each** (all passed): old wording $0.068
+  (L→S→S→L→L→S, Sol 8 of 19 requests), new wording **$0.024** (T→T→T→L→L→T, no Sol).
+  Single-model arms on the same day: Luna $0.009, Terra $0.018, Sol $0.101, all passed.
+  `trivial` jev: $0.0036 → $0.0009. Batches `20261209-114502` and `20261209-125441`.
+- **Both judges use the same wording.** **Why:** otherwise A/B disagreements could come from
+  the wording instead of the input.
+- **The wording stays neutral** (no "prefer the cheaper model"); leaning stays in code, as
+  decided on 2026-12-08.
+
 ### Earlier decisions
 
-See `proxy/go/README.md`: sticky and adaptive modes, one model per task through the tool loop,
+See the root `README.md`: sticky and adaptive modes, one model per task through the tool loop,
 request logging (null, never 0, for unreported values), routing decisions in the log,
 conversation context in the log, request recording for replay.
 
@@ -265,6 +379,21 @@ Branch `dev`:
 - `3224219` JEV routing v1, milestone 4: triggers (first request, user message, tool error, lease via
   `-lease`, default 8), the dossier (`proxy/go/dossier.go`), `trigger` in the log, `jev_state`
   holds the whole dossier. The last tool names are read from each request, not stored.
+- `84078b6` smoke-test fixes, part 1: tool errors never switch up (`no_up_after_error`), unsure
+  always stays (the Luna → Terra row and its medium effort are removed)
+- `215f0d5` smoke-test fixes, part 2: two judges on a user message and a referee; `jev_source` and
+  `jev_message_*` in the log. A "stay" from the message-only judge counts only at the up bar.
+- `91d83c0` fixed-model mode: `-mode=fixed -tier luna|terra|sol` for the single-model arms (never
+  calls JEV, `rule: "fixed"`); `-preflight`; non-fixed modes refuse to start without `jev_api_key`
+- `d1eb222` `bench/summarize` (summary.md/json per batch, any list of logs; cost estimate) and
+  `bench/prompts` (messages parsed from the scenario .md)
+- `32e0dd1` `bench/run.sh`: unattended launcher (scenario × arm × repeat, per-message timeout,
+  request cap, `--max-cost`, `--dry-run`), check scripts for all four scenarios.
+  First batch 2026-12-08 (`trivial`, jev + luna, ×1): both pass, $0.0036 and $0.0009.
+- 2026-12-09 batches (×1, all pass): `20261209-114502` (mixed + trivial, all four arms, old
+  wording) and `20261209-125441` (jev arm only, new wording). See the decision of 2026-12-09.
+- (to commit) new follow / build / think wording in `proxy/go/jev_routing.go`;
+  `bench/jevcheck` (wording check, 12 cases).
 
 Elsewhere:
 
@@ -275,6 +404,16 @@ Elsewhere:
   first.
 - 2026-12-08 design session: JEV question, dossier, triggers and rule table agreed (see
   Decisions); `proxy/go/capture.go` deleted.
+- 2026-12-08 v1 smoke test (`logs/v1-test.jsonl`, 13 requests, $0.12, `-lease 2`): all four
+  triggers fire, every request 200, only the three tier models used, staying on Luna is
+  97–99% cached. Found: a trivial tool error escalated to Sol, Luna → Sol → Luna flapping,
+  and a design task classified `follow` because of the dossier. Fixes agreed (see Decisions).
+  Not explained yet: cached tokens above what the model had seen in the session (turns 3–4),
+  and the prompt dropping from 55k to 21k tokens at turn 12.
+
+- 2026-12-08: audited the Pi setup (`research/pi-setup-audit.pdf`), nothing changed yet. The
+  cleanup shrinks every request by an estimated 6k tokens, so do it before or after graded
+  benchmark runs, not in between.
 
 ## Next steps
 
@@ -293,8 +432,23 @@ Elsewhere:
 9. Add scenario 4 (escalation) to `bench/scenarios/`; record all four scenarios.
 10. Build the replay bench; tune the bars and the lease (off / 8 / 16).
 11. Implement the dossier and the lease (**done**), then the graded live runs (to do).
+12. **Done.** Implement the smoke-test fixes: two judges on a user message, tool errors never up,
+    unsure always stays (`research/jev-classification-spec.pdf`).
 
 ## Open questions
+
+- **"Yes, go ahead" sits right at the down bar.** With a plan in the dossier, judge B scored
+  `follow` at 0.82, 0.72 and 0.75 across three runs and 0.80 in jevcheck; below 0.8 the session
+  stays on the expensive model for the whole implementation. Test a down bar of 0.7–0.75 in
+  replay.
+- **Routing can't beat Luna only on `mixed`:** Luna alone passes it ($0.009). JEV (new
+  wording, $0.024) still costs more than Terra only ($0.018), because each switch makes the
+  new model pay for the whole chat. A scenario Luna fails (e.g. `failing-loop`) is needed to
+  show where routing pays off.
+
+- **Judge A can overrule a surer judge B.** With 8+ words, A saying "go down" at 0.80 beats B
+  saying "go up" at 0.99 (follows the spec). Check how often A and B point in opposite
+  directions in replay; if it costs quality, let a clear disagreement fall to the unsure row.
 
 - **Images from tools look like a user message.** When a tool result holds an image (e.g.
   `read` of a screenshot), Pi 1.8.0 adds a `user` message "Attached image(s) from tool

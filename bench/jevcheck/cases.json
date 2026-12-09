@@ -1,0 +1,42 @@
+{
+  "wordings": {
+    "old": {
+      "instructions": "Classify the kind of work the next piece of this task needs.",
+      "follow": "The next step is already decided: follow a plan, make a small or repetitive edit, run a command, read files.",
+      "build": "Normal coding: we know what to do, but how takes some thought: write a function, fix a bug whose cause is visible.",
+      "think": "The what or the why is unclear: plan or design, debug an unknown cause, review, weigh trade-offs, or the last step failed in a way that shows the approach is wrong."
+    },
+    "new": {
+      "instructions": "Classify how much judgement the next piece of work needs.",
+      "follow": "The next step is already clear and needs little judgement: carry out a plan or instruction that was already agreed, make a small or repetitive change, look something up, read or list things, run a command, report what was found.",
+      "build": "The goal is clear and the work needs real thought, but it stays contained: create or change something of small to medium size, find and fix a problem in a limited area, make a short plan or compare a few options, review or summarize a limited piece of work.",
+      "think": "The work is open-ended, large or risky: the goal or the cause is still unclear after looking, the work spans many parts or sets the direction for later work, a wrong answer would be costly or hard to undo, or earlier attempts failed in a way that shows the approach is wrong."
+    }
+  },
+  "cases": [
+    { "name": "mixed #2 plan a fix", "expect": ["build"],
+      "state": "The tests fail. Find out why and plan a fix for each failing test, but do not edit any files yet." },
+    { "name": "mixed #6 review diff", "expect": ["build"],
+      "state": "Review all your changes with git diff. Are there any risks or edge cases left?" },
+    { "name": "mixed #5 rename", "expect": ["follow"],
+      "state": "Rename the function money to formatCents everywhere and run the tests again." },
+    { "name": "summarize README", "expect": ["follow", "build"],
+      "state": "Summarize this README in five bullet points." },
+    { "name": "email to supervisor", "expect": ["build"],
+      "state": "Write a short email to my supervisor asking to move our meeting to Friday." },
+    { "name": "compare two approaches", "expect": ["build"],
+      "state": "Compare these two approaches to caching and recommend one." },
+    { "name": "outline thesis chapter", "expect": ["think"],
+      "state": "Outline the evaluation chapter of my thesis." },
+    { "name": "production migration", "expect": ["think"],
+      "state": "Design the database migration for production, with a rollback plan." },
+    { "name": "restructure project", "expect": ["think"],
+      "state": "Restructure the whole project into separate packages." },
+    { "name": "failed twice", "expect": ["think"],
+      "state": "We tried two fixes and the test still fails the same way. What's wrong?" },
+    { "name": "yes go ahead (dossier)", "expect": ["follow"],
+      "state": "User messages (newest first):\n- Yes, go ahead.\n- The tests fail. Find out why and plan a fix for each failing test, but do not edit any files yet.\n\nLast answer (start … end):\nI ran the tests and found three bugs. 1. Subtotal ignores quantity: multiply price by qty. 2. Discount uses > instead of >= at 100.00. 3. money() prints 1.5 instead of 1.50: format with two decimals. Plan: fix them in that order and rerun go test after each fix. Shall I apply these fixes?\n\nRecent tools:\nbash, read, read, read" },
+    { "name": "list TODOs", "expect": ["follow"],
+      "state": "Read every file in docs/ and list the open TODOs." }
+  ]
+}
