@@ -17,3 +17,7 @@ are correct.
 - `proxy/` is a spike;
 - I'm learning: explain unfamiliar patterns in 1–2 lines.
 - Looking for a PDF or research doc? Start at `research/map-pdf.md`; add new PDFs to it.
+- Knowledge base: `wiki/`. For questions about what is known, what happened, why, or
+  what changed, start at `wiki/index.md`, check code/git where it's about code, and file
+  new findings back. After new research, runs, bugs or decisions, update it in the same
+  session. Rules: `wiki/RULES.md`.

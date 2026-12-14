@@ -21,15 +21,16 @@ import (
 // proxy holds everything the handler needs. The three fields that touch the
 // outside world (classify, upstream, client) are injected so tests can swap in fakes.
 type proxy struct {
-	mode     routingMode
-	lease    int    // ask JEV again after this many tool rounds; 0 = off
-	tier     string // fixed mode only: the tier every request goes to
-	store    *sessionStore
-	classify func(ctx context.Context, task string) (jevAnswer, error)
-	upstream string // OpenRouter chat completions URL
-	client   *http.Client
-	logger   *requestLogger   // nil = no request log
-	recorder *requestRecorder // nil = don't save request bodies
+	mode        routingMode
+	lease       int    // ask JEV again after this many tool rounds; 0 = off
+	tier        string // fixed mode only: the tier every request goes to
+	store       *sessionStore
+	classify    func(ctx context.Context, task string) (jevAnswer, error)
+	upstream    string // OpenRouter chat completions URL
+	upstreamKey string // optional OpenRouter key; if set it replaces Pi's Authorization (so Pi can run with a dummy key)
+	client      *http.Client
+	logger      *requestLogger   // nil = no request log
+	recorder    *requestRecorder // nil = don't save request bodies
 }
 
 func main() {
@@ -73,9 +74,10 @@ func main() {
 		classify: func(ctx context.Context, task string) (jevAnswer, error) {
 			return classifyTask(ctx, jevKey, task)
 		},
-		upstream: "https://openrouter.ai/api/v1/chat/completions",
-		client:   http.DefaultClient,
-		logger:   reqLog,
+		upstream:    "https://openrouter.ai/api/v1/chat/completions",
+		upstreamKey: os.Getenv("openrouter_api_key"),
+		client:      http.DefaultClient,
+		logger:      reqLog,
 	}
 	if *recordDir != "" {
 		p.recorder = &requestRecorder{dir: *recordDir}
@@ -289,9 +291,13 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 3. copy auth, set content type
+	// 3. set upstream headers
+	if p.upstreamKey != "" {
+		authorization = "Bearer " + p.upstreamKey
+	}
 	req.Header.Set("Authorization", authorization)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Session-Id", sessionID)
 	req.Header.Set("X-OpenRouter-Metadata", "enabled") // optional for metadata
 
 	// 4. send. From here on the request counts as forwarded: exactly one log line.

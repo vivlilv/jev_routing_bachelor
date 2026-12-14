@@ -39,13 +39,13 @@ func TestClassifyTaskQuestionAndProbabilities(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := sent.Questions["task_tier"]
-	if q.Instructions != "Classify the kind of work the next piece of this task needs." {
+	if q.Instructions != "Classify how much judgement the next piece of work needs." {
 		t.Errorf("instructions = %q", q.Instructions)
 	}
 	want := map[string]string{ // word for word: changing a description changes the experiment
-		"follow": "The next step is already decided: follow a plan, make a small or repetitive edit, run a command, read files.",
-		"build":  "Normal coding: we know what to do, but how takes some thought: write a function, fix a bug whose cause is visible.",
-		"think":  "The what or the why is unclear: plan or design, debug an unknown cause, review, weigh trade-offs, or the last step failed in a way that shows the approach is wrong.",
+		"follow": "The next step is already clear and needs little judgement: carry out a plan or instruction that was already agreed, make a small or repetitive change, look something up, read or list things, run a command, report what was found.",
+		"build":  "The goal is clear and the work needs real thought, but it stays contained: create or change something of small to medium size, find and fix a problem in a limited area, make a short plan or compare a few options, review or summarize a limited piece of work.",
+		"think":  "The work is open-ended, large or risky: the goal or the cause is still unclear after looking, the work spans many parts or sets the direction for later work, a wrong answer would be costly or hard to undo, or earlier attempts failed in a way that shows the approach is wrong.",
 	}
 	if !reflect.DeepEqual(q.Criteria, want) || sent.State != "the state" {
 		t.Errorf("criteria = %q, state = %q", q.Criteria, sent.State)

@@ -4,7 +4,7 @@
 > source of truth for agents and for me. **History is in `DECISIONS.md`**: read it only to
 > understand *why* something is this way, never as the plan. `D-xx` links point there.
 > Terms: `GLOSSARY.md`. How to run: `README.md`, `bench/README.md`.
-> Last updated 2026-12-09.
+> Last updated 2026-12-14.
 
 ## Vision
 
@@ -130,9 +130,9 @@ for replay (D-13). Logs and recordings hold prompts: local and gitignored only.
 | Unattended benchmark (`bench/run.sh`, checks, summary) | Built; first ×1 batches done |
 | Wording check (`bench/jevcheck`) | Built |
 | jev-viz | v1 built; needs the sync commit for the current log format; switch-tax column waits for `tax.js` |
-| `session_id` passthrough to OpenRouter | To do |
-| Replay bench (tune bars, lease, referee on recorded runs) | Recording built; replay tool to do |
-| Reasoning effort as its own arm (Terra + effort rules) | To do; first check that changing effort keeps the cache |
+| Session affinity to OpenRouter | Built and tested with local mocks (D-23) |
+| Replay bench (tune bars, lease, referee on recorded runs), `bench/replay/` | Recording built; replay tool deferred under D-21 |
+| Reasoning effort as its own arm (Terra + effort rules) | Cut for now (D-21); first check that changing effort keeps the cache |
 
 ### Out of scope (D-14, D-17)
 
@@ -153,27 +153,43 @@ for replay (D-13). Logs and recordings hold prompts: local and gitignored only.
 with its own proxy, minimal Pi harness (D-17), then grades it with
 `scenarios/<name>.check.sh`. Results: `bench/data/results/<batch>/summary.md`.
 
-**Arms:** `jev` (adaptive), `luna`, `terra`, `sol` (fixed). Planned: Terra + effort rules.
+**Arms:** `jev` (adaptive), `luna`, `terra`, `sol` (fixed).
 
-**Scenarios now:**
+**Scenarios (D-21): two, about 10 user messages each**, graded by hidden tests:
 
-| Scenario | Fixture | What it is |
+| Scenario | Who talks | Shape |
 |---|---|---|
-| `trivial` | cart | one question; nothing may change |
-| `mixed` | cart | 6 prompts: look, plan a fix, "yes go ahead", add a table test, rename, review |
-| `plan-tools-summary` | cart | plan, implement, summarize |
-| `failing-loop` | slug | a task meant to make a cheap model loop or fail |
+| `dev` | a programmer who knows what they want (spec-driven) | hard plan first, then clear small delegated tasks, one mid-to-high build, quick questions, a final write-up where a mistake is costly |
+| `student` | someone preparing for an exam or thesis | jumps between easy and hard, vague asks, uncertainty, back to easy questions |
 
-Planned: an **escalation** scenario (mid-level tasks, then one hard one), because
-without it the benchmark only tests switching down. (D-14)
+Prompts are written: `bench/scenarios/dev.md` (10 messages) and `bench/scenarios/student.md`
+(15, longer on purpose). Fixtures (`bench/fixture/dev|student/`), hidden checks
+(`bench/scenarios/<name>.hidden/`) and graders (`<name>.check.sh`) are **built**, each with a
+selftest (reference solution passes, naive ones fail the intended check). The first
+Luna/Sol calibration has been run and regraded. Both tied on all hard checks in both
+scenarios (one run each). The batch summary still reflects the old graders. Per-check
+reporting in the summary is pending. See [wiki results](wiki/results.md#calibration-batch-20261210-131132-new-scenarios-luna-vs-sol-1-each).
+`trivial`, `mixed`, `plan-tools-summary`, and `failing-loop` serve as smoke tests.
 
-**Method:** tune with the replay bench (cheap, cached JEV answers); measure with graded live
-runs, single-model arms once per scenario, JEV 3 times, compared by median. Record pass/fail,
+**Grading:** hidden tests added only after the run (edge cases, `go test -race`, an
+invariant documented only in a fixture file), `go vet`, a diff-size cap; write-ups are
+checked against facts planted in the fixture. **Calibration:** run Luna and Sol once per
+scenario first and classify every check as control (both pass), discriminating (only Sol
+passes) or broken (a reference solution fails it). **Scoring:** per check, about 8 per
+scenario; headline = cost per passed check; hard (executable) checks count for claims,
+soft (keyword) checks are reported apart. Each trap has a reference and a naive solution
+the check must tell apart (D-21). **Saved per run:**
+workspace, proxy log, recorded bodies, and grader output. A standalone diff against the
+untouched fixture is pending. Optional: the author's blind 1–5 rating.
+
+**Method:** measure with graded live runs, single-model arms once per scenario,
+JEV 3 times, compared by median. Record pass/fail,
 cost, cache hit, switches, JEV calls and latency. (D-14)
 
-## Status (2026-12-09)
+## Status (2026-12-14)
 
-- Everything above marked "Built" works end to end.
+- The adaptive and fixed modes have run end to end. All proxy modes forward Pi’s
+  session header to OpenRouter, and the proxy race tests pass (D-23).
 - Latest results, `mixed`, ×1 each, all passed: Luna $0.009 · Terra $0.018 · **JEV $0.024**
   (T→T→T→L→L→T) · Sol $0.101. `trivial`: JEV $0.0009 (went to Luna).
 - **On `mixed`, Luna alone passes,** so routing can at best match Luna only. A scenario Luna
@@ -181,18 +197,20 @@ cost, cache hit, switches, JEV calls and latency. (D-14)
 
 ## Next steps
 
-1. Fix the scenario label files (`bench/scenarios/*.labels.json`): they still say
-   `cheap`/`strong` and expect `strong` after a tool error, which D-17 never does.
-2. Run `failing-loop` and `plan-tools-summary` on all arms (×1), then decide the escalation
-   scenario.
-3. Pass `session_id` through to OpenRouter.
-4. Sync jev-viz with the current log format (prompt written 2026-12-08); implement
-   `wastedCacheCost` in `~/jev-viz/tax.js` with
-   `max(0, min(prev.prompt_tokens, cur.prompt_tokens) − cur.cached_tokens)` × (input − cached).
-5. Build the replay bench; tune the down bar (0.7–0.8), the lease (off / 8 / 16) and the referee.
-6. Check whether changing reasoning effort keeps the cache warm (one logged test), then the
-   effort arm.
-7. Full batch: 3 repeats for the JEV arm.
+Code freeze: end of 2026-12-15 (D-22). Budget for live runs ≈ $15.
+
+1. Revise and recalibrate the hard steps that failed to separate Luna from Sol.
+2. Finish per-check reporting and diff capture. Include cost per passed hard check and
+   summarize the logged upstream and JEV latency. The launcher already records requests,
+   preserves workspaces and captures grader output. Run model-generated code in isolation
+   during grading as well as during Pi calls.
+3. Check the complete grading and reporting path on a small run before starting the
+   final batches.
+
+The replay tool is absent. D-21 moved it to future work if its original cutoff was
+missed. The runner already saves the request bodies needed for replay.
+
+**Cut:** effort arm, jev-viz sync, simple-rule arm.
 
 ## Open questions
 
@@ -210,7 +228,7 @@ cost, cache hit, switches, JEV calls and latency. (D-14)
 - **Failing `go test` counts as a tool error** (exit code 1 with output), also when failing
   tests are expected while debugging.
 - Turn-to-turn cache misses on the same model may be provider hops (check `provider_name`
-  via `/api/v1/generation?id=`); `session_id` passthrough should fix them.
+  via `/api/v1/generation?id=`). Measure cache hits now that the session header is forwarded.
 - The `cost` unit: OpenRouter's docs say both credits and USD.
 - Reasoning effort and cache: changing the effort field may break the cache (OpenAI
   documents a `configuration_update` item that keeps it). Test before using.
@@ -219,3 +237,6 @@ cost, cache hit, switches, JEV calls and latency. (D-14)
 
 - **Switch bars that depend on chat size:** a switch at 80k tokens throws away far more
   cache than one at 5k. Left out: a third thing to tune, and it blurs "does JEV judge well?".
+- **A simple-rule arm (no JEV):** the same proxy, but code rules pick the model, e.g. first
+  user message → Sol, everything after → Luna. Shows whether JEV beats a free rule, not
+  only one model all the way. Small; after a scenario Luna fails exists. (D-20)

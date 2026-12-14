@@ -5,7 +5,7 @@
 # At the end: bench/data/results/<batch>/summary.md and summary.json.
 #
 #   bench/run.sh --scenarios mixed,trivial --arms jev,luna,terra,sol --repeats 3 \
-#                [--lease 4] [--max-cost 1.00] [--dry-run] [--yes]
+#                [--lease 4] [--max-cost 1.00] [--dry-run] [--yes] [--no-sandbox]
 #
 # See bench/README.md, "Run unattended".
 set -euo pipefail
@@ -30,6 +30,7 @@ usage: bench/run.sh --scenarios A,B --arms jev,luna,terra,sol [options]
   --max-requests N      per run; the run is aborted at N requests (default 80)
   --dry-run             print the plan and the exact commands, run nothing
   --yes                 don't ask before starting
+  --no-sandbox          run Pi without bench/pi-sandbox.sh (Pi can then see your home folder)
 EOF
 }
 
@@ -37,7 +38,7 @@ die() { echo "run.sh: $*" >&2; exit 1; }
 
 # ---------- arguments ----------
 scenarios="" arms_arg="" repeats=1 lease="" max_cost="" dry=0 yes=0
-prompt_timeout=600 max_requests=80
+prompt_timeout=600 max_requests=80 sandbox=1
 while (($#)); do
   case "$1" in
     --scenarios) scenarios=${2:?}; shift 2 ;;
@@ -49,6 +50,7 @@ while (($#)); do
     --max-requests) max_requests=${2:?}; shift 2 ;;
     --dry-run) dry=1; shift ;;
     --yes) yes=1; shift ;;
+    --no-sandbox) sandbox=0; shift ;;
     -h | --help) usage; exit 0 ;;
     *) usage >&2; die "unknown argument: $1" ;;
   esac
@@ -82,8 +84,17 @@ proxy_args_for() {
 # Pi's command for one message, minus the message (per-call --session-id, so
 # every call continues the same session; checked in the Milestone 0 spike)
 pi_cmd=(pi -p --provider bachelor-proxy --model openai/gpt-6.1-terra
-  --no-skills --no-mcp --no-extensions --no-context-files --no-prompt-templates --no-approve
-  --session-dir "$data/sessions")
+  --no-skills --no-mcp --no-extensions --no-context-files --no-prompt-templates --no-approve)
+# Pi runs inside bench/pi-sandbox.sh (no view of your home folder), where the run's
+# sessions folder is /tmp/sessions; --no-sandbox runs it plainly.
+if ((sandbox)); then pi_cmd+=(--session-dir /tmp/sessions); else pi_cmd+=(--session-dir "$data/sessions"); fi
+
+# In the sandbox Pi gets a dummy key, so the proxy must hold the OpenRouter key itself.
+if ((sandbox)) && ! grep -q '^openrouter_api_key=.' "$root/.env" 2>/dev/null; then
+  die "no openrouter_api_key in $root/.env (the sandboxed Pi has only a dummy key). Add it once, without printing it:
+  printf 'openrouter_api_key=%s\\n' \"\$(pi auth print-bearer-token --provider openrouter)\" >> $root/.env
+or run with --no-sandbox"
+fi
 
 # ---------- build once per batch ----------
 mkdir -p "$bin" "$data/runs" "$data/results"
@@ -137,18 +148,20 @@ if ((dry)); then
     mapfile -d '' msgs < <("$bin/prompts" "$bench/scenarios/$s.md")
     for a in "${arm_list[@]}"; do
       run="$s-$a-<ts>"
+      sbx=""
+      if ((sandbox)); then sbx="$bench/pi-sandbox.sh $data/work/$run $data/runs/$run.out --"; fi
       echo
       echo "# $run  (× $repeats)"
       echo "BENCH_RUN_ID=$run $bench/setup.sh $s"
       echo "(cd $proxydir && $bin/proxy $(proxy_args_for "$a") -log $data/runs/$run.jsonl -record $data/runs/$run) &"
       echo "# wait until 127.0.0.1:$port accepts connections (20 s)"
       for m in "${msgs[@]}"; do
-        printf '(cd %s && timeout --kill-after=10 %s %s --session-id <sid> -- %q)\n' \
-          "$data/work/$run" "$prompt_timeout" "${pi_cmd[*]}" "$m"
+        printf '(cd %s && timeout --kill-after=10 %s %s %s --session-id <sid> -- %q)\n' \
+          "$data/work/$run" "$prompt_timeout" "$sbx" "${pi_cmd[*]}" "$m"
       done
       echo "# stop the proxy"
       if [[ -f $bench/scenarios/$s.check.sh ]]; then
-        echo "(cd $data/work/$run && BENCH_ANSWER=$data/runs/$run.out/answer-${#msgs[@]}.txt bash $bench/scenarios/$s.check.sh)"
+        echo "(cd $data/work/$run && BENCH_ANSWER=$data/runs/$run.out/answer-${#msgs[@]}.txt BENCH_OUT=$data/runs/$run.out BENCH_HIDDEN_DIR=$bench/scenarios/$s.hidden bash $bench/scenarios/$s.check.sh)"
       else
         echo "# no $s.check.sh: result 'unchecked'"
       fi
@@ -281,11 +294,13 @@ run_one() {
   done
 
   # 3. Pi, one call per message, all in one session
+  local sandbox_prefix=()
+  if ((sandbox)); then sandbox_prefix=("$bench/pi-sandbox.sh" "$work" "$out" --); fi
   local msgs
   mapfile -d '' msgs < <("$bin/prompts" "$bench/scenarios/$scenario.md")
   for i in "${!msgs[@]}"; do
     n=$((i + 1))
-    (cd "$work" && exec timeout --kill-after=10 "$prompt_timeout" "${pi_cmd[@]}" --session-id "$sid" -- "${msgs[$i]}") \
+    (cd "$work" && exec timeout --kill-after=10 "$prompt_timeout" "${sandbox_prefix[@]}" "${pi_cmd[@]}" --session-id "$sid" -- "${msgs[$i]}") \
       </dev/null >"$out/answer-$n.txt" 2>"$out/pi-$n.err" &
     pi_pid=$!
     local why="" tick=0
@@ -317,6 +332,11 @@ run_one() {
       write_meta aborted "$why"
       return
     fi
+    # state after message n: a hash of the whole work tree (own index file, so the
+    # run's git index stays untouched). Graders compare steps, e.g. "step 11 changed nothing".
+    GIT_INDEX_FILE=$out/.state-index git -C "$work" add -A >/dev/null 2>&1 || true
+    GIT_INDEX_FILE=$out/.state-index git -C "$work" write-tree >"$out/state-$n.txt" 2>/dev/null || true
+    rm -f "$out/.state-index"
   done
 
   # 4. stop the proxy
@@ -326,7 +346,7 @@ run_one() {
   local check=$bench/scenarios/$scenario.check.sh
   if [[ ! -f $check ]]; then
     write_meta unchecked ""
-  elif (cd "$work" && BENCH_ANSWER=$out/answer-${#msgs[@]}.txt timeout 300 bash "$check") >"$out/check.txt" 2>&1; then
+  elif (cd "$work" && BENCH_ANSWER=$out/answer-${#msgs[@]}.txt BENCH_OUT=$out BENCH_HIDDEN_DIR=$bench/scenarios/$scenario.hidden timeout 600 bash "$check") >"$out/check.txt" 2>&1; then
     write_meta pass ""
   else
     write_meta fail "$(grep -m1 '^FAIL' "$out/check.txt" || echo "check failed, see $out/check.txt")"

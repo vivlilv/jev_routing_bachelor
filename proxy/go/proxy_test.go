@@ -53,8 +53,9 @@ func (f *fakeClassifier) calls() int {
 
 // upstreamRequest is what the fake OpenRouter saw in one request.
 type upstreamRequest struct {
-	body map[string]any
-	auth string
+	body      map[string]any
+	auth      string
+	sessionID string
 }
 
 // fakeUpstream stands in for OpenRouter. It runs inside an httptest.Server
@@ -72,7 +73,11 @@ func (f *fakeUpstream) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	var body map[string]any
 	_ = json.NewDecoder(r.Body).Decode(&body)
 	f.mu.Lock()
-	f.requests = append(f.requests, upstreamRequest{body: body, auth: r.Header.Get("Authorization")})
+	f.requests = append(f.requests, upstreamRequest{
+		body:      body,
+		auth:      r.Header.Get("Authorization"),
+		sessionID: r.Header.Get("X-Session-Id"),
+	})
 	f.mu.Unlock()
 
 	ctype := f.ctype
@@ -248,6 +253,9 @@ func TestRouting(t *testing.T) {
 					if got := up.models()[i]; got != s.wantModel {
 						t.Errorf("step %d (session %s): routed to %q, want %q", i, s.session, got, s.wantModel)
 					}
+					if got := up.requests[i].sessionID; got != s.session {
+						t.Errorf("step %d: upstream X-Session-Id = %q, want %q", i, got, s.session)
+					}
 				}
 				if got := jev.calls(); got != tc.wantCalls {
 					t.Errorf("JEV calls = %d, want %d", got, tc.wantCalls)
@@ -330,7 +338,7 @@ func TestPassthrough(t *testing.T) {
 	up.status = http.StatusTeapot // any non-200, to prove status is relayed
 	up.reply = `{"from":"upstream"}`
 
-	in := `{"model":"pi-choice","stream":true,"temperature":0.2,
+	in := `{"model":"pi-choice","session_id":"body-session","stream":true,"temperature":0.2,
 		"tools":[{"type":"function","function":{"name":"read"}}],
 		"messages":` + msgsToolTurn + `}`
 	rec := send(t, p, "s1", in)

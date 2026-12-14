@@ -49,6 +49,7 @@ in the copy (exit 0 = pass). Run ids are `<scenario>-<arm>-YYYYMMDD-HHMMSS`.
 | `--max-requests N` | per run, default 80 log lines; the run is marked `aborted` |
 | `--dry-run` | print the plan, the cost estimate and the exact commands; start nothing |
 | `--yes` | don't ask before starting (needed when there is no terminal) |
+| `--no-sandbox` | run Pi plainly. By default Pi runs in `bench/pi-sandbox.sh` (bubblewrap): it sees only its project copy at `/tmp/work`, the system read-only, and a fake `~/.pi` with the proxy provider; not your home folder, the repo, the wiki or hidden tests. The environment is cleared. |
 
 Before starting it builds the proxy and the tools once, checks that `jev_api_key`
 is set (`proxy -preflight`) and that port 9999 is free, then prints the plan and a

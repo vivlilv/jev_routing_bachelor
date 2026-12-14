@@ -35,6 +35,9 @@ Rules for this file:
 | D-17 | 2026-12-08 | Two judges; tool errors never up; unsure stays; minimal harness | Current |
 | D-18 | 2026-12-08 | Unattended benchmark; fixed-model mode | Current |
 | D-19 | 2026-12-09 | New follow / build / think wording | Current |
+| D-20 | 2026-12-09 | Simple-rule arm as small future work; latency secondary | Current |
+
+| D-23 | 2026-12-14 | Forward the Pi session header to OpenRouter in all modes | Current |
 
 ---
 
@@ -359,3 +362,92 @@ Data: `bench/data/jev-probs.jsonl`.
 - Both judges use the same wording. **Why:** otherwise A/B disagreements could come from
   the wording instead of the input.
 - The wording stays neutral; leaning stays in code (as in D-15).
+
+## D-20 · 2026-12-09 · Simple-rule arm as small future work; latency secondary
+
+**Status:** Current.
+
+- **A simple-rule arm is future work, not the main focus.** Code rules pick the model
+  without JEV, e.g. first user message → Sol, everything after → Luna.
+  **Why:** the current arms only compare JEV with one model all the way; a free rule shows
+  whether JEV itself adds anything (the midterm aims name "simple-rule baselines"). Not
+  now: on `mixed` Luna alone passes, so every arm ties until a scenario Luna fails exists.
+- **Focus: does JEV routing save money without losing quality; latency is secondary.**
+  It is argued, not benchmarked: a meaningful request takes 15–20 s, JEV < 500 ms (the
+  author's numbers; to back with logged `latency_ms` / `jev_latency_ms`).
+  `PROJECT.md` stays about the proxy architecture.
+
+## D-21 · 2026-12-10 · Final benchmark: two scenarios, hidden-test grading, code freeze 12 Dec
+
+**Status:** Current, except the code-freeze deadline and December 13 handoff, which were
+Replaced by D-22. (Replaces the scenario list and "escalation scenario" plan of D-14;
+the other parts of D-14 stand.)
+
+- **Deadline:** code frozen at the end of 2026-12-12 (18:00 target); the morning of
+  2026-12-13 starts the report. Budget for live runs: about **$15**. Overnight unattended
+  batches count as build time.
+- **Two scenarios, about 10 user messages each**, replacing the four now in `bench/`:
+  1. **`dev` (spec-driven programmer):** the user knows what they want. Hard planning
+     first, then a chain of clear, small, delegated tasks, one mid-to-high build, a few
+     quick questions, a final write-up where a mistake is costly.
+  2. **`student` (casual exam/thesis preparation):** jumps between easy and hard, vague
+     asks, uncertainty ("is this right?"), going back to easy questions.
+  **Why two:** the thesis claim needs realistic workflows (hard planning, many small
+  tasks between, a mid-to-high build, back to easy, a risky write-up), not four synthetic
+  ones. `mixed` and `trivial` stay in the repo as smoke tests but are not headline results.
+- **Grading = hidden tests, main focus.** The grader adds test files the model never saw
+  only after the run: edge cases, `go test -race`, an invariant documented only in a file
+  of the fixture, plus `go vet` and a diff-size cap. Report-style answers are graded
+  against facts planted in the fixture (a grep list), not by length.
+  **Why:** `mixed` passes on Luna with a green `go test` and a few greps, so it shows
+  nothing about quality; cheap models must be able to *fail* some tasks, or there is
+  nothing for routing to save.
+- **Calibration before use:** run Luna and Sol once on each scenario; a task is kept only
+  if it separates them (Luna fails a hidden check, Sol passes). If a whole scenario can't
+  be separated, redesign its hard steps.
+- **Artifacts saved per run:** final workspace, diff, log, grade, so results can be shown
+  (and rated by the author; the human 1–5 rating is optional, hidden tests come first).
+- **Replay bench stays in scope** as a parallel track by a subagent in `bench/replay/`,
+  lower priority than the scenarios; if it doesn't work by 2026-12-12 14:00 it becomes
+  future work. Needs recorded runs, so calibration and dry runs use `-record`.
+  Check it must pass: replay with the original settings reproduces the original decisions.
+- **Cut for now:** effort arm, jev-viz sync (tax column), simple-rule arm (first to add
+  back if time remains). `session_id` passthrough stays (it affects the cache numbers).
+- Thresholds 0.6 / 0.8 / 8 words stay placeholders until replay can tune them.
+- **Pi runs in a sandbox (added 2026-12-10):** each Pi call goes through
+  `bench/pi-sandbox.sh` (bubblewrap): home folder hidden, workspace shown as `/tmp/work`,
+  system read-only, fake `~/.pi` with only the `bachelor-proxy` provider (never
+  `auth.json`) with a dummy API key, per-run session folder, cleared environment;
+  `--no-sandbox` turns it off. **The proxy holds the OpenRouter key** (`openrouter_api_key`
+  in `.env`, optional; replaces the `Authorization` Pi sends), so the real key never enters
+  the sandbox where the model could read and leak it.
+  **Why:** Pi can browse parent folders; reading `PROJECT.md`, the wiki or the scenario
+  files would reveal the traps and send the author's private files to the model provider.
+  Hidden tests therefore stay in the main repo (`bench/scenarios/<name>.hidden/`).
+- **Reporting and check design (added 2026-12-10 after a short literature search; the
+  papers were seen only as search excerpts, not verified):** results are scored **per
+  check** (about 8 per scenario), headline metric **cost per passed check**; checks are
+  split into **hard** (executable) and **soft** (keywords), headline claims use hard ones
+  only; each hidden check must trace to the spec or a universal property; each trap gets
+  a reference solution (must pass) and a naive one (must fail); calibration classifies
+  every check as control, discriminating or broken. No LLM judge as main grader, no IRT.
+  **Why:** one run per arm is noisy and two scenarios are two samples; weak tests inflate
+  pass rates; keyword checks are gameable. Details: `wiki/topics/benchmark.md`.
+
+## D-22 · 2026-12-14 · Move the code freeze to 15 December
+
+**Status:** Current.
+
+- Viv moved the coding deadline to the end of 2026-12-15. The remaining development
+  should leave the project ready to run benchmarks and document their results after
+  the freeze.
+
+## D-23 · 2026-12-14 · Forward Pi’s session header to OpenRouter
+
+**Status:** Current. Extends D-04 and implements the planned passthrough in D-21.
+
+- Every routing mode forwards Pi’s required `X-Session-Id` to OpenRouter. The request
+  body keeps any existing `session_id`, which takes precedence at OpenRouter.
+- The header lets OpenRouter reuse the provider serving a model in that session.
+  Local mock tests verified the header and body behavior. The effect on live cache
+  hits is still to be measured. See [OpenRouter Chat Completions](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion).

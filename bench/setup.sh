@@ -11,7 +11,9 @@ name="${1:-}"
 case "$name" in
   mixed | plan-tools-summary | trivial) fixture=cart ;;
   failing-loop) fixture=slug ;;
-  *) echo "usage: $0 mixed|plan-tools-summary|trivial|failing-loop [proxy flags...]" >&2; exit 2 ;;
+  dev) fixture=dev ;;
+  student) fixture=student ;;
+  *) echo "usage: $0 mixed|plan-tools-summary|trivial|failing-loop|dev|student [proxy flags...]" >&2; exit 2 ;;
 esac
 shift
 extra="${*:-}"
