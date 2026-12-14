@@ -47,7 +47,7 @@ four runs overlap, each with a separate loopback port and Pi configuration.
 | `--lease N` | jev arm only: the proxy's `-lease` (default: the proxy's 8) |
 | `--max-cost USD` | cancel active runs and stop starting new ones once the batch logs exceed this OpenRouter cost. In-flight requests can exceed the cutoff. |
 | `--prompt-timeout SEC` | per message, default 600; the run is marked `aborted` |
-| `--max-requests N` | per run, default 80 log lines; the run is marked `aborted` |
+| `--max-requests N` | optional per-run cap. Default 0 disables it. At 80 requests, progress displays a warning. |
 | `--dry-run` | print the plan, the cost estimate and the exact commands; start nothing |
 | `--yes` | don't ask before starting (needed when there is no terminal) |
 | `--no-sandbox` | run Pi plainly. By default Pi runs in `bench/pi-sandbox.sh` (bubblewrap): it sees only its project copy at `/tmp/work`, the system read-only, and a fake `~/.pi` with the proxy provider; not your home folder, the repo, the wiki or hidden tests. The environment is cleared. |
@@ -57,6 +57,19 @@ prints the plan and a rough cost from earlier runs. Serial mode uses port 9999.
 Parallel runs use ports assigned by Linux. Ctrl+C cancels active runs, records
 them as aborted, and still writes the summary. Use serial mode for latency
 measurements where contention from other runs would affect the comparison.
+
+Every five seconds the launcher prints each active run's task, elapsed time,
+request counts, observed cost, and latest Pi action. Use the run ID printed at
+startup to read the conversation and tool activity from a second terminal:
+
+```sh
+bench/run.sh watch RUN_ID --follow
+```
+
+Omit `--follow` to print the saved transcript and exit. The viewer reads the
+session file on the host. The benchmark can keep its sandbox enabled. The
+launcher checks Bash syntax at startup and executes a snapshot of the script, so
+editing the launcher during a batch cannot change the running scheduler.
 
 Pi runs as one `pi -p --session-id <uuid> -- "<message>"` call per message, all
 with the same session id, so the whole scenario is one session (the minimal flags

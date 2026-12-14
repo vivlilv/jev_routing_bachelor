@@ -39,6 +39,7 @@ Rules for this file:
 
 | D-23 | 2026-12-14 | Forward the Pi session header to OpenRouter in all modes | Current |
 | D-24 | 2026-12-14 | Opt-in parallel benchmark jobs | Current |
+| D-26 | 2026-12-14 | Benchmark progress and optional request cap | Current |
 
 ---
 
@@ -466,3 +467,17 @@ the other parts of D-14 stand.)
   because in-flight requests can still be billed. Started runs remain in the summary.
 - The batch records the configured number of jobs. Use serial batches when measuring
   latency without contention from other runs on the same machine.
+
+## D-26 · 2026-12-14 · Benchmark progress and optional request cap
+
+**Status:** Current. Extends D-18 and D-24.
+
+- Show each active run's prompt, elapsed time, request count, cost and recent Pi
+  action. Read Pi's saved session from the host with `bench/run.sh watch`.
+- Warn at 80 requests. Only abort on request count when `--max-requests N` is set
+  to a positive number. Keep the per-message timeout and optional batch cost cutoff.
+- Syntax-check and execute a snapshot of the launcher. An edit during an earlier
+  batch coincided with a Bash parse error before summary generation.
+- Both Luna and Terra reached the final review in batch `20261214-133219` before
+  the old cap stopped them. The viewer makes it possible to inspect that work
+  while the run is still in progress.

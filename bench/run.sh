@@ -9,6 +9,15 @@
 # See bench/README.md, "Run unattended".
 set -euo pipefail
 
+# Bash reads scripts incrementally. Run a syntax-checked copy so edits on disk
+# during a long batch cannot change the rest of the script under the scheduler.
+if [[ ${BACH_BENCH_SNAPSHOT:-} != 1 ]]; then
+  bench_source=$(<"$0")
+  bash -n -c "$bench_source"
+  BACH_BENCH_SNAPSHOT=1 exec bash -c "$bench_source" "$0" "$@"
+fi
+unset BACH_BENCH_SNAPSHOT
+
 bench=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$bench")
 data=$bench/data
@@ -19,6 +28,7 @@ port=9999
 usage() {
   cat <<'EOF'
 usage: bench/run.sh --scenarios A,B --arms jev,luna,terra,sol [options]
+       bench/run.sh watch RUN_ID [--follow]
 
   --scenarios LIST      scenario names (bench/scenarios/<name>.md)
   --arms LIST           jev (adaptive JEV routing), luna, terra, sol (one model)
@@ -27,7 +37,7 @@ usage: bench/run.sh --scenarios A,B --arms jev,luna,terra,sol [options]
   --lease N             jev arm only: proxy -lease N (default: the proxy's default)
   --max-cost USD        stop the batch once this batch's logs cost more than this
   --prompt-timeout SEC  per message; the run is aborted after it (default 600)
-  --max-requests N      per run; the run is aborted at N requests (default 80)
+  --max-requests N      optional per-run request cap (0 disables it, the default)
   --dry-run             print the plan and the exact commands, run nothing
   --yes                 don't ask before starting
   --no-sandbox          run Pi without bench/pi-sandbox.sh (Pi can then see your home folder)
@@ -36,9 +46,14 @@ EOF
 
 die() { echo "run.sh: $*" >&2; exit 1; }
 
+if [[ ${1:-} == watch ]]; then
+  shift
+  exec python3 "$bench/observe.py" watch "$data" "$@"
+fi
+
 # ---------- arguments ----------
 scenarios="" arms_arg="" repeats=1 lease="" max_cost="" dry=0 yes=0
-prompt_timeout=600 max_requests=80 sandbox=1 jobs=1
+prompt_timeout=600 max_requests=0 sandbox=1 jobs=1
 while (($#)); do
   case "$1" in
     --scenarios) scenarios=${2:?}; shift 2 ;;
@@ -71,14 +86,12 @@ done
 [[ -z $lease || $lease =~ ^[0-9]+$ ]] || die "--lease must be a number"
 [[ -z $max_cost || $max_cost =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--max-cost must be a number like 1.00"
 [[ $prompt_timeout =~ ^[1-9][0-9]*$ ]] || die "--prompt-timeout must be seconds"
-[[ $max_requests =~ ^[1-9][0-9]*$ ]] || die "--max-requests must be a positive number"
-for tool in go pi timeout git setsid pkill; do
+[[ $max_requests =~ ^(0|[1-9][0-9]*)$ ]] || die "--max-requests must be a nonnegative integer"
+for tool in go pi timeout git setsid pkill python3; do
   command -v "$tool" >/dev/null || die "$tool not found in PATH"
 done
 if ((sandbox)); then
-  for tool in bwrap python3; do
-    command -v "$tool" >/dev/null || die "$tool not found in PATH"
-  done
+  command -v bwrap >/dev/null || die "bwrap not found in PATH"
   [[ -x $bench/pi-sandbox.sh ]] || die "benchmark sandbox script is missing or not executable"
 fi
 
@@ -146,7 +159,9 @@ for s in "${scenario_list[@]}"; do
     printf '  %-20s %-6s × %d   %d messages, proxy %s\n' "$s" "$a" "$repeats" "${prompt_count[$s]}" "$(proxy_args_for "$a")"
   done
 done
-echo "Limits: ${prompt_timeout}s per message, $max_requests requests per run${max_cost:+, batch stops above \$$max_cost}"
+request_limit="no request cap"
+if ((max_requests)); then request_limit="$max_requests requests per run"; fi
+echo "Limits: ${prompt_timeout}s per message, $request_limit${max_cost:+, batch stops above \$$max_cost}"
 echo "Rough cost, from earlier runs in $data/runs:"
 "$bin/summarize" -estimate -runs "$data/runs" -repeats "$repeats" "${pairs[@]}"
 
@@ -276,12 +291,18 @@ over_budget() { # true when --max-cost is set and the batch's logs cost more
 }
 log_lines() { [[ -f $1 ]] && wc -l <"$1" || echo 0; }
 
+write_progress() {
+  local file=$data/runs/$run.out/progress
+  printf '%s\n' "$1" "$2" "$3" "$(date +%s)" "$4" >"$file.tmp"
+  mv -f "$file.tmp" "$file"
+}
+
 # ---------- one run ----------
 run_one() {
   # The parent prepares these paths and a fallback aborted grade before spawning.
   local work=$data/work/$run log=$data/runs/$run.jsonl out=$data/runs/$run.out
   local address proxy_port=$port deadline
-  local i n
+  local i n requests_before
 
   if ((jobs > 1)); then proxy_port=0; fi
   BENCH_RUN_ID=$run setsid "$bench/setup.sh" "$scenario" >"$out/setup.txt" 2>&1 &
@@ -318,13 +339,19 @@ run_one() {
   mapfile -d '' msgs < <("$bin/prompts" "$bench/scenarios/$scenario.md")
   for i in "${!msgs[@]}"; do
     n=$((i + 1))
+    requests_before=$(log_lines "$log")
+    if ((max_requests && requests_before >= max_requests)); then
+      write_meta aborted "request cap ($max_requests requests)"
+      return
+    fi
+    write_progress message "$n/${#msgs[@]}" "$requests_before" "${msgs[$i]}"
     (cd "$work" && exec setsid timeout --kill-after=10 "$prompt_timeout" "${sandbox_prefix[@]}" "${pi_cmd[@]}" --session-id "$sid" -- "${msgs[$i]}") \
       </dev/null >"$out/answer-$n.txt" 2>"$out/pi-$n.err" &
     task_pid=$!
     local why="" rc=0
-    while kill -0 "$task_pid" 2>/dev/null; do
+    while ((max_requests)) && kill -0 "$task_pid" 2>/dev/null; do
       sleep 1
-      if (($(log_lines "$log") >= max_requests)); then
+      if (($(log_lines "$log") >= max_requests)) && kill -0 "$task_pid" 2>/dev/null; then
         why="request cap ($max_requests requests)"
         kill_task
         break
@@ -360,6 +387,7 @@ run_one() {
     write_meta unchecked ""
     return
   fi
+  write_progress grading "${#msgs[@]}/${#msgs[@]}" "$(log_lines "$log")" ""
   (cd "$work" && BENCH_ANSWER=$out/answer-${#msgs[@]}.txt BENCH_OUT=$out \
     BENCH_HIDDEN_DIR=$bench/scenarios/$scenario.hidden exec setsid timeout --kill-after=10 600 bash "$check") >"$out/check.txt" 2>&1 &
   task_pid=$!
@@ -377,7 +405,7 @@ mkdir "$results"
 printf '{"jobs": %s}\n' "$jobs" >"$results/batch.json"
 declare -a batch_logs=()
 declare -A workers=()
-started=0 stop_reason=""
+started=0 stop_reason="" next_progress=0
 
 start_run() {
   run=$scenario-$arm-$(date +%Y%m%d-%H%M%S)
@@ -389,9 +417,10 @@ start_run() {
   mkdir "$data/runs/$run.out"
   (umask 077; : >"$log")
   write_meta aborted "worker exited before reporting"
+  write_progress setup "0/${prompt_count[$scenario]}" 0 ""
   batch_logs+=("$log")
   started=$((started + 1))
-  printf '[%d/%d] %s × %s #%d ...\n' "$started" "$total_runs" "$scenario" "$arm" "$rep"
+  printf '[%d/%d] %s × %s #%d · %s\n' "$started" "$total_runs" "$scenario" "$arm" "$rep" "$run"
   (
     trap worker_exit EXIT
     trap worker_cancel TERM
@@ -399,7 +428,7 @@ start_run() {
     printf '%s: %s%s  $%s  %s requests\n' "$run" "$status" \
       "${reason:+ ($reason)}" "$("$bin/summarize" -cost "$log")" "$(log_lines "$log")"
   ) &
-  workers[$!]=1
+  workers[$!]=$run
 }
 
 reap_workers() {
@@ -428,6 +457,11 @@ poll_batch() {
   reap_workers
   if [[ -z $stop_reason ]] && over_budget; then
     stop_reason="batch cost passed \$$max_cost"
+  fi
+  if [[ -z $stop_reason ]] && ((${#workers[@]} && SECONDS >= next_progress)); then
+    next_progress=$((SECONDS + 5))
+    python3 "$bench/observe.py" progress "$data" "${workers[@]}" ||
+      printf 'run.sh: progress display failed; batch is still running\n' >&2
   fi
 }
 

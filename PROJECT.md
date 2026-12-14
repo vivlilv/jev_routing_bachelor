@@ -154,6 +154,11 @@ gets a fresh fixture copy, its own proxy and a Pi session (D-17), then is graded
 sandboxed runs with separate loopback ports. Results and the worker limit are saved
 under `bench/data/results/<batch>/`.
 
+The launcher prints per-run task progress, request counts, observed cost and
+recent Pi activity. `bench/run.sh watch RUN_ID --follow` reads the saved Pi session
+from the host. The per-run request cap is opt-in. The per-message timeout and
+optional batch cost cutoff still apply. See D-26.
+
 **Arms:** `jev` (adaptive), `luna`, `terra`, `sol` (fixed).
 
 **Scenarios (D-21): two, about 10 user messages each**, graded by hidden tests:
