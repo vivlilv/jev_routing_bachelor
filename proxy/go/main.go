@@ -8,8 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -40,9 +43,14 @@ func main() {
 	logPath := flag.String("log", "requests.jsonl", "per-request usage log (JSON Lines, appended)")
 	recordDir := flag.String("record", "", "also save each forwarded request body under this folder (off when empty)")
 	lease := flag.Int("lease", 8, "adaptive mode: ask JEV again after this many tool rounds (0 = off)")
+	port := flag.Int("port", 9999, "loopback port (0 selects a free port)")
+	readyFile := flag.String("ready-file", "", "publish the bound address in this file after listening")
 	flag.Parse()
 	if *lease < 0 {
 		log.Fatalf("-lease must be 0 or more, got %d", *lease)
+	}
+	if *port < 0 || *port > 65535 {
+		log.Fatalf("-port must be between 0 and 65535, got %d", *port)
 	}
 	tier, err := fixedTier(routingMode(*mode), *tierName)
 	if err != nil {
@@ -85,10 +93,36 @@ func main() {
 	}
 	http.HandleFunc("/v1/chat/completions", p.handle)
 	log.Printf("routing mode: %s %s, request log: %s", p.mode, *tierName, *logPath)
-	if err := http.ListenAndServe("127.0.0.1:9999", nil); err != nil {
+	listener, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(*port)))
+	if err != nil {
 		log.Fatal(err)
-		os.Exit(1)
 	}
+	if *readyFile != "" {
+		if err := publishReadyAddress(*readyFile, listener.Addr().String()); err != nil {
+			_ = listener.Close()
+			log.Fatal(err)
+		}
+	}
+	if err := http.Serve(listener, nil); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func publishReadyAddress(path, address string) error {
+	file, err := os.CreateTemp(filepath.Dir(path), ".proxy-ready-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(file.Name())
+	_, writeErr := fmt.Fprintln(file, address)
+	closeErr := file.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(file.Name(), path)
 }
 
 // tierByName maps the -tier flag to a tier label.

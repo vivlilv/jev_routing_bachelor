@@ -1,11 +1,10 @@
 #!/usr/bin/env bash
-# Runs benchmark scenarios unattended. For each scenario × arm × repeat, one after
-# the other (the proxy's port 9999 is fixed): a fresh fixture copy, a proxy of its
-# own, Pi fed the scenario's messages, the proxy stopped, the scenario's check.
+# Runs benchmark scenarios unattended. Each scenario × arm × repeat gets its own
+# fixture, proxy, Pi session and grade. --jobs controls how many runs overlap.
 # At the end: bench/data/results/<batch>/summary.md and summary.json.
 #
 #   bench/run.sh --scenarios mixed,trivial --arms jev,luna,terra,sol --repeats 3 \
-#                [--lease 4] [--max-cost 1.00] [--dry-run] [--yes] [--no-sandbox]
+#                [--jobs 4] [--lease 4] [--max-cost 1.00] [--dry-run] [--yes]
 #
 # See bench/README.md, "Run unattended".
 set -euo pipefail
@@ -24,6 +23,7 @@ usage: bench/run.sh --scenarios A,B --arms jev,luna,terra,sol [options]
   --scenarios LIST      scenario names (bench/scenarios/<name>.md)
   --arms LIST           jev (adaptive JEV routing), luna, terra, sol (one model)
   --repeats N           runs per scenario × arm (default 1)
+  --jobs N              simultaneous runs (default 1; N > 1 requires the sandbox)
   --lease N             jev arm only: proxy -lease N (default: the proxy's default)
   --max-cost USD        stop the batch once this batch's logs cost more than this
   --prompt-timeout SEC  per message; the run is aborted after it (default 600)
@@ -38,12 +38,13 @@ die() { echo "run.sh: $*" >&2; exit 1; }
 
 # ---------- arguments ----------
 scenarios="" arms_arg="" repeats=1 lease="" max_cost="" dry=0 yes=0
-prompt_timeout=600 max_requests=80 sandbox=1
+prompt_timeout=600 max_requests=80 sandbox=1 jobs=1
 while (($#)); do
   case "$1" in
     --scenarios) scenarios=${2:?}; shift 2 ;;
     --arms) arms_arg=${2:?}; shift 2 ;;
     --repeats) repeats=${2:?}; shift 2 ;;
+    --jobs) jobs=${2:?}; shift 2 ;;
     --lease) lease=${2:?}; shift 2 ;;
     --max-cost) max_cost=${2:?}; shift 2 ;;
     --prompt-timeout) prompt_timeout=${2:?}; shift 2 ;;
@@ -65,13 +66,21 @@ for a in "${arm_list[@]}"; do
   [[ $a =~ ^(jev|luna|terra|sol)$ ]] || die "unknown arm $a (jev, luna, terra, sol)"
 done
 [[ $repeats =~ ^[1-9][0-9]*$ ]] || die "--repeats must be a positive number"
+[[ $jobs =~ ^[1-9][0-9]{0,8}$ ]] || die "--jobs must be a positive number (up to 9 digits)"
+((sandbox || jobs == 1)) || die "--jobs greater than 1 requires the sandbox"
 [[ -z $lease || $lease =~ ^[0-9]+$ ]] || die "--lease must be a number"
 [[ -z $max_cost || $max_cost =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--max-cost must be a number like 1.00"
 [[ $prompt_timeout =~ ^[1-9][0-9]*$ ]] || die "--prompt-timeout must be seconds"
 [[ $max_requests =~ ^[1-9][0-9]*$ ]] || die "--max-requests must be a positive number"
-for tool in go pi timeout git; do
+for tool in go pi timeout git setsid pkill; do
   command -v "$tool" >/dev/null || die "$tool not found in PATH"
 done
+if ((sandbox)); then
+  for tool in bwrap python3; do
+    command -v "$tool" >/dev/null || die "$tool not found in PATH"
+  done
+  [[ -x $bench/pi-sandbox.sh ]] || die "benchmark sandbox script is missing or not executable"
+fi
 
 # proxy flags for an arm
 proxy_args_for() {
@@ -119,7 +128,7 @@ for a in "${arm_list[@]}"; do
   fi
 done
 port_open() { (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; }
-if ((!dry)) && port_open; then
+if ((!dry && jobs == 1)) && port_open; then
   die "port $port is in use: stop the other proxy first (ss -ltnp | grep $port)"
 fi
 
@@ -131,7 +140,7 @@ pairs=()
 for s in "${scenario_list[@]}"; do for a in "${arm_list[@]}"; do pairs+=("$s:$a"); done; done
 
 echo
-echo "Batch $batch: $total_runs runs, one after the other"
+echo "Batch $batch: $total_runs runs, up to $jobs at a time"
 for s in "${scenario_list[@]}"; do
   for a in "${arm_list[@]}"; do
     printf '  %-20s %-6s × %d   %d messages, proxy %s\n' "$s" "$a" "$repeats" "${prompt_count[$s]}" "$(proxy_args_for "$a")"
@@ -144,17 +153,22 @@ echo "Rough cost, from earlier runs in $data/runs:"
 if ((dry)); then
   echo
   echo "Dry run. Each run would execute (<ts> = start time, <sid> = a new uuid):"
+  proxy_port=$port
+  if ((jobs > 1)); then proxy_port=0; fi
   for s in "${scenario_list[@]}"; do
     mapfile -d '' msgs < <("$bin/prompts" "$bench/scenarios/$s.md")
     for a in "${arm_list[@]}"; do
       run="$s-$a-<ts>"
       sbx=""
-      if ((sandbox)); then sbx="$bench/pi-sandbox.sh $data/work/$run $data/runs/$run.out --"; fi
+      if ((sandbox)); then
+        sbx="$bench/pi-sandbox.sh $data/work/$run $data/runs/$run.out --"
+        if ((jobs > 1)); then sbx="env BENCH_PROXY_BASE_URL=http://<proxy-address>/v1 $sbx"; fi
+      fi
       echo
       echo "# $run  (× $repeats)"
       echo "BENCH_RUN_ID=$run $bench/setup.sh $s"
-      echo "(cd $proxydir && $bin/proxy $(proxy_args_for "$a") -log $data/runs/$run.jsonl -record $data/runs/$run) &"
-      echo "# wait until 127.0.0.1:$port accepts connections (20 s)"
+      echo "(cd $proxydir && $bin/proxy $(proxy_args_for "$a") -port $proxy_port -ready-file $data/runs/$run.out/proxy.ready -log $data/runs/$run.jsonl -record $data/runs/$run) &"
+      echo "# wait for proxy.ready to contain the bound address (20 s)"
       for m in "${msgs[@]}"; do
         printf '(cd %s && timeout --kill-after=10 %s %s %s --session-id <sid> -- %q)\n' \
           "$data/work/$run" "$prompt_timeout" "$sbx" "${pi_cmd[*]}" "$m"
@@ -178,22 +192,31 @@ if ((!yes)); then
   [[ $answer =~ ^[yY] ]] || { echo "Nothing started."; exit 0; }
 fi
 
-# ---------- process handling ----------
-# The proxy runs in the background; Pi runs under `timeout`, which puts itself and
-# everything Pi starts (bash tool commands too) into a new process group. Killing
-# that group (kill -- -PID) stops all of them at once, so nothing is left behind.
-proxy_pid="" pi_pid=""
-
-kill_pi() {
-  [[ -n $pi_pid ]] || return 0
-  kill -TERM -- "-$pi_pid" 2>/dev/null || true
+# ---------- worker process handling ----------
+# Each command gets a Linux session so cancellation also reaches process groups
+# that graders create with their own timeouts.
+proxy_pid="" task_pid=""
+kill_task() {
+  [[ -n $task_pid ]] || return 0
+  pkill -TERM -s "$task_pid" 2>/dev/null || true
+  kill -TERM "$task_pid" 2>/dev/null || true
   for _ in 1 2 3 4 5; do
-    kill -0 "$pi_pid" 2>/dev/null || break
+    kill -0 "$task_pid" 2>/dev/null || break
     sleep 1
   done
-  kill -KILL -- "-$pi_pid" 2>/dev/null || true
-  wait "$pi_pid" 2>/dev/null || true
-  pi_pid=""
+  pkill -KILL -s "$task_pid" 2>/dev/null || true
+  wait "$task_pid" 2>/dev/null || true
+  task_pid=""
+}
+
+wait_task() {
+  local rc=0
+  wait "$task_pid" || rc=$?
+  if ((rc == 124 || rc == 137)); then
+    pkill -KILL -s "$task_pid" 2>/dev/null || true
+  fi
+  task_pid=""
+  return "$rc"
 }
 
 stop_proxy() {
@@ -203,26 +226,18 @@ stop_proxy() {
   proxy_pid=""
 }
 
-# A trap runs a command when the script gets a signal or exits. EXIT covers
-# errors (set -e) too; INT is Ctrl+C. Background jobs of a script ignore Ctrl+C,
-# so without this the proxy would keep running and hold the port.
-batch_logs=() run="" meta_written=1
-on_exit() {
-  kill_pi
+worker_exit() {
+  kill_task
   stop_proxy
 }
-on_interrupt() {
-  trap - INT TERM
-  echo
-  echo "Interrupted: stopping Pi and the proxy."
-  kill_pi
-  stop_proxy
-  ((meta_written)) || write_meta aborted "interrupted"
-  summarize_batch
-  exit 130
+
+worker_cancel() {
+  local why=interrupted
+  [[ ! -s $results/stop-reason ]] || why=$(<"$results/stop-reason")
+  worker_exit
+  write_meta aborted "$why"
+  exit 0
 }
-trap on_exit EXIT
-trap on_interrupt INT TERM
 
 json_str() { # minimal JSON string escaping for our own short texts
   local s=${1//\\/\\\\}
@@ -234,20 +249,20 @@ json_str() { # minimal JSON string escaping for our own short texts
 scenario="" arm="" rep=0 sid="" status="" reason=""
 write_meta() {
   status=$1 reason=$2
-  cat >"$data/runs/$run.meta.json" <<EOF
+  cat >"$data/runs/$run.meta.json.tmp" <<EOF
 {"run": $(json_str "$run"), "batch": $(json_str "$batch"), "scenario": $(json_str "$scenario"),
  "arm": $(json_str "$arm"), "repeat": $rep, "status": $(json_str "$status"), "reason": $(json_str "$reason"),
  "prompts": ${prompt_count[$scenario]}, "session_id": $(json_str "$sid"),
  "proxy_args": $(json_str "$(proxy_args_for "$arm")")}
 EOF
-  meta_written=1
+  mv -f "$data/runs/$run.meta.json.tmp" "$data/runs/$run.meta.json"
 }
 
 summarize_batch() {
   ((${#batch_logs[@]})) || { echo "No runs, no summary."; return; }
   mkdir -p "$results"
   printf '%s\n' "${batch_logs[@]}" >"$results/logs.txt"
-  "$bin/summarize" -out "$results" -title "Batch $batch" "${batch_logs[@]}" >/dev/null
+  "$bin/summarize" -out "$results" -title "Batch $batch (jobs=$jobs)" "${batch_logs[@]}" >/dev/null
   echo
   cat "$results/summary.md"
   echo
@@ -262,36 +277,39 @@ over_budget() { # true when --max-cost is set and the batch's logs cost more
 log_lines() { [[ -f $1 ]] && wc -l <"$1" || echo 0; }
 
 # ---------- one run ----------
-stop_batch=0
 run_one() {
-  local work log out ts i n
-  status="" reason="" meta_written=0
-  ts=$(date +%Y%m%d-%H%M%S)
-  run=$scenario-$arm-$ts
-  while [[ -e $data/work/$run ]]; do sleep 1; ts=$(date +%Y%m%d-%H%M%S); run=$scenario-$arm-$ts; done
-  work=$data/work/$run log=$data/runs/$run.jsonl out=$data/runs/$run.out
-  mkdir -p "$out"
-  batch_logs+=("$log")
-  sid=$(cat /proc/sys/kernel/random/uuid)
+  # The parent prepares these paths and a fallback aborted grade before spawning.
+  local work=$data/work/$run log=$data/runs/$run.jsonl out=$data/runs/$run.out
+  local address proxy_port=$port deadline
+  local i n
 
-  # 1. fresh fixture copy with this run id
-  BENCH_RUN_ID=$run "$bench/setup.sh" "$scenario" >"$out/setup.txt"
+  if ((jobs > 1)); then proxy_port=0; fi
+  BENCH_RUN_ID=$run setsid "$bench/setup.sh" "$scenario" >"$out/setup.txt" 2>&1 &
+  task_pid=$!
+  if ! wait_task; then
+    write_meta aborted "fixture setup failed (see $out/setup.txt)"
+    return
+  fi
 
-  # 2. proxy, from proxy/go so it finds ../../.env
   local args
   read -ra args <<<"$(proxy_args_for "$arm")"
-  (cd "$proxydir" && exec "$bin/proxy" "${args[@]}" -log "$log" -record "$data/runs/$run") >"$out/proxy.log" 2>&1 &
+  (cd "$proxydir" && exec "$bin/proxy" "${args[@]}" -port "$proxy_port" \
+    -ready-file "$out/proxy.ready" -log "$log" -record "$data/runs/$run") >"$out/proxy.log" 2>&1 &
   proxy_pid=$!
-  # wait for the port: poll until a TCP connect works, or give up after 20 s
-  local deadline=$((SECONDS + 20))
-  until port_open; do
+  deadline=$((SECONDS + 20))
+  until [[ -s $out/proxy.ready ]]; do
     if ! kill -0 "$proxy_pid" 2>/dev/null || ((SECONDS >= deadline)); then
-      stop_proxy
       write_meta aborted "proxy did not start (see $out/proxy.log)"
       return
     fi
     sleep 0.2
   done
+  address=$(<"$out/proxy.ready")
+  if [[ ! $address =~ ^127\.0\.0\.1:[0-9]+$ ]] || ! kill -0 "$proxy_pid" 2>/dev/null; then
+    write_meta aborted "proxy did not publish a live loopback address (see $out/proxy.log)"
+    return
+  fi
+  if ((jobs > 1)); then export BENCH_PROXY_BASE_URL="http://$address/v1"; fi
 
   # 3. Pi, one call per message, all in one session
   local sandbox_prefix=()
@@ -300,25 +318,20 @@ run_one() {
   mapfile -d '' msgs < <("$bin/prompts" "$bench/scenarios/$scenario.md")
   for i in "${!msgs[@]}"; do
     n=$((i + 1))
-    (cd "$work" && exec timeout --kill-after=10 "$prompt_timeout" "${sandbox_prefix[@]}" "${pi_cmd[@]}" --session-id "$sid" -- "${msgs[$i]}") \
+    (cd "$work" && exec setsid timeout --kill-after=10 "$prompt_timeout" "${sandbox_prefix[@]}" "${pi_cmd[@]}" --session-id "$sid" -- "${msgs[$i]}") \
       </dev/null >"$out/answer-$n.txt" 2>"$out/pi-$n.err" &
-    pi_pid=$!
-    local why="" tick=0
-    while kill -0 "$pi_pid" 2>/dev/null; do
+    task_pid=$!
+    local why="" rc=0
+    while kill -0 "$task_pid" 2>/dev/null; do
       sleep 1
-      tick=$((tick + 1))
       if (($(log_lines "$log") >= max_requests)); then
         why="request cap ($max_requests requests)"
-      elif ((tick % 5 == 0)) && over_budget; then
-        why="batch cost passed \$$max_cost"
-        stop_batch=1
+        kill_task
+        break
       fi
-      if [[ -n $why ]]; then kill_pi; break; fi
     done
     if [[ -z $why ]]; then
-      local rc=0
-      wait "$pi_pid" || rc=$?
-      pi_pid=""
+      wait_task || rc=$?
       if ((rc == 124 || rc == 137)); then
         why="timeout after ${prompt_timeout}s on message $n"
       elif ((rc != 0)); then
@@ -328,7 +341,6 @@ run_one() {
       fi
     fi
     if [[ -n $why ]]; then
-      stop_proxy
       write_meta aborted "$why"
       return
     fi
@@ -346,29 +358,101 @@ run_one() {
   local check=$bench/scenarios/$scenario.check.sh
   if [[ ! -f $check ]]; then
     write_meta unchecked ""
-  elif (cd "$work" && BENCH_ANSWER=$out/answer-${#msgs[@]}.txt BENCH_OUT=$out BENCH_HIDDEN_DIR=$bench/scenarios/$scenario.hidden timeout 600 bash "$check") >"$out/check.txt" 2>&1; then
-    write_meta pass ""
-  else
-    write_meta fail "$(grep -m1 '^FAIL' "$out/check.txt" || echo "check failed, see $out/check.txt")"
+    return
+  fi
+  (cd "$work" && BENCH_ANSWER=$out/answer-${#msgs[@]}.txt BENCH_OUT=$out \
+    BENCH_HIDDEN_DIR=$bench/scenarios/$scenario.hidden exec setsid timeout --kill-after=10 600 bash "$check") >"$out/check.txt" 2>&1 &
+  task_pid=$!
+  local grade_rc=0
+  wait_task || grade_rc=$?
+  case $grade_rc in
+    0) write_meta pass "" ;;
+    124|137) write_meta aborted "grader timed out (see $out/check.txt)" ;;
+    *) write_meta fail "$(grep -m1 '^FAIL' "$out/check.txt" || echo "check failed, see $out/check.txt")" ;;
+  esac
+}
+
+# ---------- batch scheduler ----------
+mkdir "$results"
+printf '{"jobs": %s}\n' "$jobs" >"$results/batch.json"
+declare -a batch_logs=()
+declare -A workers=()
+started=0 stop_reason=""
+
+start_run() {
+  run=$scenario-$arm-$(date +%Y%m%d-%H%M%S)
+  if [[ -e $data/runs/$run.out || -e $data/work/$run ]]; then
+    run=$scenario-$arm-$(date +%Y%m%d-%H%M%S%N)
+  fi
+  sid=$(cat /proc/sys/kernel/random/uuid)
+  local log=$data/runs/$run.jsonl
+  mkdir "$data/runs/$run.out"
+  (umask 077; : >"$log")
+  write_meta aborted "worker exited before reporting"
+  batch_logs+=("$log")
+  started=$((started + 1))
+  printf '[%d/%d] %s × %s #%d ...\n' "$started" "$total_runs" "$scenario" "$arm" "$rep"
+  (
+    trap worker_exit EXIT
+    trap worker_cancel TERM
+    run_one
+    printf '%s: %s%s  $%s  %s requests\n' "$run" "$status" \
+      "${reason:+ ($reason)}" "$("$bin/summarize" -cost "$log")" "$(log_lines "$log")"
+  ) &
+  workers[$!]=1
+}
+
+reap_workers() {
+  local pid
+  for pid in "${!workers[@]}"; do
+    if ! kill -0 "$pid" 2>/dev/null; then
+      wait "$pid" || true
+      unset 'workers[$pid]'
+    fi
+  done
+}
+
+stop_workers() {
+  local pid
+  (("${#workers[@]}")) || return 0
+  printf '%s\n' "${stop_reason:-batch scheduler exited}" >"$results/stop-reason"
+  for pid in "${!workers[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
+  for pid in "${!workers[@]}"; do
+    while kill -0 "$pid" 2>/dev/null; do wait "$pid" || true; done
+    wait "$pid" 2>/dev/null || true
+  done
+  workers=()
+}
+
+poll_batch() {
+  reap_workers
+  if [[ -z $stop_reason ]] && over_budget; then
+    stop_reason="batch cost passed \$$max_cost"
   fi
 }
 
-# ---------- the batch ----------
-done_runs=0
+trap stop_workers EXIT
+trap 'stop_reason=interrupted' INT TERM
 for scenario in "${scenario_list[@]}"; do
   for arm in "${arm_list[@]}"; do
     for ((rep = 1; rep <= repeats; rep++)); do
-      if over_budget 2>/dev/null; then stop_batch=1; fi
-      if ((stop_batch)); then break 3; fi
-      done_runs=$((done_runs + 1))
-      echo "[$done_runs/$total_runs] $scenario × $arm #$rep ..."
-      run_one
-      printf '[%d/%d] %s: %s%s  $%s  %s requests\n' "$done_runs" "$total_runs" "$run" "$status" \
-        "${reason:+ ($reason)}" "$("$bin/summarize" -cost "$data/runs/$run.jsonl")" "$(log_lines "$data/runs/$run.jsonl")"
+      poll_batch
+      while [[ -z $stop_reason ]] && (("${#workers[@]}" >= jobs)); do
+        sleep 1
+        poll_batch
+      done
+      [[ -z $stop_reason ]] || break 3
+      start_run
     done
   done
 done
-if ((stop_batch)); then
-  echo "Stopped: this batch's logs cost more than \$$max_cost after $done_runs of $total_runs runs."
+while [[ -z $stop_reason ]] && (("${#workers[@]}")); do
+  sleep 1
+  poll_batch
+done
+if [[ -n $stop_reason ]]; then
+  echo "Stopped: $stop_reason after starting $started of $total_runs runs."
+  stop_workers
 fi
 summarize_batch
+if [[ $stop_reason == interrupted ]]; then exit 130; fi

@@ -148,10 +148,11 @@ for replay (D-13). Logs and recordings hold prompts: local and gitignored only.
 
 ## Benchmark
 
-**How it runs** (D-18, details in `bench/README.md`): `bench/run.sh --scenarios … --arms …
---repeats N` runs each scenario × arm × repeat one after the other on a fresh fixture copy
-with its own proxy, minimal Pi harness (D-17), then grades it with
-`scenarios/<name>.check.sh`. Results: `bench/data/results/<batch>/summary.md`.
+**How it runs** (D-18, D-24, details in `bench/README.md`): each scenario × arm × repeat
+gets a fresh fixture copy, its own proxy and a Pi session (D-17), then is graded by
+`scenarios/<name>.check.sh`. The default is serial. `--jobs N` opts into N simultaneous
+sandboxed runs with separate loopback ports. Results and the worker limit are saved
+under `bench/data/results/<batch>/`.
 
 **Arms:** `jev` (adaptive), `luna`, `terra`, `sol` (fixed).
 

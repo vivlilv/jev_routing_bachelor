@@ -33,11 +33,12 @@ Rules for this file:
 | D-15 | 2026-12-08 | JEV question, dossier, triggers, rule table | Current, partly replaced |
 | D-16 | 2026-12-08 | Choices made while coding v1 | Current, partly replaced |
 | D-17 | 2026-12-08 | Two judges; tool errors never up; unsure stays; minimal harness | Current |
-| D-18 | 2026-12-08 | Unattended benchmark; fixed-model mode | Current |
+| D-18 | 2026-12-08 | Unattended benchmark; fixed-model mode | Current, serial-only runner replaced by D-24 |
 | D-19 | 2026-12-09 | New follow / build / think wording | Current |
 | D-20 | 2026-12-09 | Simple-rule arm as small future work; latency secondary | Current |
 
 | D-23 | 2026-12-14 | Forward the Pi session header to OpenRouter in all modes | Current |
+| D-24 | 2026-12-14 | Opt-in parallel benchmark jobs | Current |
 
 ---
 
@@ -321,7 +322,7 @@ Data: `bench/data/jev-probs.jsonl`.
 
 ## D-18 · 2026-12-08 · Unattended benchmark; fixed-model mode
 
-**Status:** Current.
+**Status:** Current, except the serial-only runner, which was Replaced by D-24.
 
 - **`-mode=fixed -tier luna|terra|sol`** sends every request to that tier and never calls
   JEV; `rule: "fixed"`, `trigger` and `jev_*` null. [`TestFixedMode`, `TestFixedTierFlag`]
@@ -451,3 +452,17 @@ the other parts of D-14 stand.)
 - The header lets OpenRouter reuse the provider serving a model in that session.
   Local mock tests verified the header and body behavior. The effect on live cache
   hits is still to be measured. See [OpenRouter Chat Completions](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion).
+
+## D-24 · 2026-12-14 · Opt-in parallel benchmark jobs
+
+**Status:** Current. Replaces the serial-only launcher in D-18.
+
+- `--jobs N` runs up to N sandboxed runs simultaneously. The default is one job.
+  Pi messages inside a run are sequential and use one session ID.
+- Each parallel proxy binds to a free loopback port and publishes its address after
+  binding. The worker passes that address to its own sandbox configuration.
+- The scheduler owns the batch cost cutoff and summary. On interrupt or cost cutoff
+  it stops launching work and cancels active workers. The cutoff is best effort
+  because in-flight requests can still be billed. Started runs remain in the summary.
+- The batch records the configured number of jobs. Use serial batches when measuring
+  latency without contention from other runs on the same machine.
