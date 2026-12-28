@@ -58,11 +58,11 @@ func classifyTask(ctx context.Context, apiKey, task string) (jevAnswer, error) {
 		"questions": map[string]any{
 			"task_tier": map[string]any{
 				"type":         "choice",
-				"instructions": "Classify the kind of work the next piece of this task needs.",
+				"instructions": "Classify how much judgement the next piece of work needs.",
 				"criteria": map[string]string{
-					tierFollow: "The next step is already decided: follow a plan, make a small or repetitive edit, run a command, read files.",
-					tierBuild:  "Normal coding: we know what to do, but how takes some thought: write a function, fix a bug whose cause is visible.",
-					tierThink:  "The what or the why is unclear: plan or design, debug an unknown cause, review, weigh trade-offs, or the last step failed in a way that shows the approach is wrong.",
+					tierFollow: "The next step is already clear and needs little judgement: carry out a plan or instruction that was already agreed, make a small or repetitive change, look something up, read or list things, run a command, report what was found.",
+					tierBuild:  "The goal is clear and the work needs real thought, but it stays contained: create or change something of small to medium size, find and fix a problem in a limited area, make a short plan or compare a few options, review or summarize a limited piece of work.",
+					tierThink:  "The work is open-ended, large or risky: the goal or the cause is still unclear after looking, the work spans many parts or sets the direction for later work, a wrong answer would be costly or hard to undo, or earlier attempts failed in a way that shows the approach is wrong.",
 				},
 			},
 		},

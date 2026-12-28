@@ -1,324 +1,258 @@
-# PROJECT: JEV routing for Pi
+# PROJECT: JEV routing for Pi (the current state)
 
-Decided 2026-12-08. Detailed decisions (each enforced by a test) live in `proxy/go/README.md`;
-terms are in `GLOSSARY.md`.
+> **This file describes NOW:** the design as built and the plan as agreed. It is the
+> source of truth for agents and for me. **History is in `DECISIONS.md`**: read it only to
+> understand *why* something is this way, never as the plan. `D-xx` links point there.
+> Terms: `GLOSSARY.md`. How to run: `README.md`, `bench/README.md`.
+> Last updated 2026-12-22.
 
 ## Vision
 
 A coding agent re-sends the whole conversation on every request, so a long task gets
-expensive on a strong model. This thesis builds a router that sits between the Pi agent and
-OpenRouter and asks JEV (a cheap classifier) which model each part of a task needs.
+expensive on a strong model. This thesis builds a router between the Pi agent and
+OpenRouter that asks JEV (a cheap classifier) which model each part of a task needs.
 
 **Thesis question:** does JEV routing save money without losing quality, and in which
 workflows does it overspend?
 
-The key constraint is the prompt cache. Each model has its own cache, and no cache is shared
-between models, even within one family. A switch therefore pays full price for whatever the
-new model hasn't seen. The router has to switch rarely and on purpose (see
-`research/cache-switching.html` and `research/jev-routing-pi-caching.md`).
+**The key constraint is the prompt cache.** Each model has its own cache; none is shared
+between models, even within one family. A switch makes the new model pay full input price
+for the whole conversation it hasn't seen (≈ chat size × input price), so the router must
+switch rarely and on purpose. (`research/cache-switching.html`)
 
 ## The three core parts
 
-1. **Router proxy** (`proxy/go`). Pi sends its full request to the proxy, the proxy swaps
-   `model` (and later `reasoning.effort`) and forwards the request to OpenRouter unchanged
-   otherwise.
-2. **JEV decision layer.** On a trigger, JEV gets a small dossier of the conversation and
-   answers with a tier and a confidence. Plain code applies gates and fallbacks.
-3. **Measurement.** A per-request log (`requests.jsonl`), the jev-viz ledger (`~/jev-viz`),
-   a replay bench (`bench/`) and graded live runs.
+1. **Router proxy** (`proxy/go`). Pi sends its full request to the proxy, which replaces
+   `model` and forwards the request to OpenRouter. Benchmark runs also apply a
+   shared output-token cap (D-25).
+2. **JEV decision layer.** On a trigger, JEV gets a compact view of the conversation and
+   answers `follow` / `build` / `think` with probabilities; plain code decides.
+3. **Measurement.** A per-request log, the jev-viz viewer (`~/jev-viz`), the unattended
+   benchmark (`bench/`), and later a replay bench for tuning.
 
-## Architecture
+## Architecture now
 
 ```
-Pi ──full request──► Go proxy ──full request (model + effort swapped)──► OpenRouter (Luna | Terra | Sol)
-                       │  ▲                                                   │
-                       │  └──────────── usage: cached tokens, cost ◄──────────┘
-                       ├─ trigger? user message · tool error (read from text) · lease of N rounds used up
-                       │     yes → JEV gets the dossier → follow | build | think + probabilities
-                       │     no  → keep the current route
-                       ├─ rule table: up if top prob ≥ up bar; down if ≥ down bar and not after an error;
-                       │         unsure or JEV error → stay on Terra/Sol; on Luna or no model yet → Terra
-                       └─ one log line per request → jev-viz · bench
+Pi ──full request──► Go proxy ──same request, "model" replaced──► OpenRouter (Luna | Terra | Sol)
+                       │  ▲                                              │
+                       │  └───────────── usage: tokens, cached, cost ◄───┘
+                       ├─ trigger?  first request · user message · tool error · lease (N tool rounds)
+                       │     yes → JEV (user message: two judges in parallel) → label + probabilities
+                       │     no  → keep the session's model
+                       ├─ rule table (code) → tier → model
+                       └─ one log line per request (+ optional request recording)
 ```
 
-- **The judge and the worker are separate.** JEV sees only the dossier. The execution model
-  always gets the full, unchanged request.
-- **JEV answers, code decides.** JEV returns typed answers with probabilities; thresholds,
-  gates and fallbacks are plain code that can be tested.
+- **The judge and the worker are separate.** JEV sees only a compact view; the model
+  gets the full conversation and tool definitions.
+- **JEV answers, code decides.** Bars, gates and fallbacks are plain, tested code. (D-15)
 
-### Tiers
+### How a model is chosen (`-mode=adaptive`)
 
-| Tier | OpenRouter model | JEV label | Role |
+1. **No trigger** (a tool round inside the lease) → keep the model. `reuse_on_tool_call`
+2. **Triggers:** the session's first request; a user message; a tool error (detected from
+   Pi's output text); a lease of N tool rounds since the last JEV call (`-lease`, default
+   8, 0 = off). *Why:* a phase change inside a long tool loop can only be caught this way,
+   but every mid-loop switch is expensive. (D-15)
+3. **What JEV sees:**
+   - **judge B, the dossier** (every trigger): the last 3 user messages (newest first),
+     the start and end of the last answer, the last 8 tool names, and after a tool error
+     the tail of its output. Never the current model. *Why:* "yes, go ahead" means nothing
+     alone; JEV must not copy the current model. (D-15)
+   - **judge A, the message alone** (user messages only, in parallel with B). *Why:* a
+     history full of "read this file" drowned out a clear design request. (D-17)
+4. **Referee:** A is used if the message has ≥ 8 words and A is sure enough by the table
+   below (a "stay" from A also needs ≥ 0.6); otherwise B; if neither, the unsure row. (D-17)
+5. **Rule table**, on the top probability of the answer used. A session with no model yet
+   is judged as if on Terra. (D-15, D-16, D-17)
+
+   | JEV says | Condition | Result | `rule` | Why |
+   |---|---|---|---|---|
+   | same tier | (A: top ≥ 0.6) | stay | `stay` | nothing to change |
+   | higher tier | top ≥ **0.6**, not a tool error | switch up | `switch_up` | a wrong step up only costs money |
+   | lower tier | top ≥ **0.8**, not a tool error | switch down | `switch_down` | a wrong step down costs quality |
+   | higher tier | tool error | stay | `no_up_after_error` | most errors are trivial (wrong path) |
+   | lower tier | tool error | stay | `no_down_after_error` | don't go cheaper while something fails |
+   | anything | below the bar, or JEV failed | stay; no model yet → Terra | `unsure_stay` / `unsure_default_terra` | when unsure, don't switch: a switch pays the whole chat |
+
+   0.6, 0.8 and 8 words are **placeholders**, to be tuned. A JEV failure never blocks a
+   request.
+
+### Modes
+
+| Mode | What it does | Used for |
+|---|---|---|
+| `adaptive` (default) | the routing above | the JEV arm |
+| `fixed -tier luna\|terra\|sol` | always one model, never calls JEV, same log (D-18) | single-model arms |
+| `sticky` | asks JEV once per session, then keeps that model (D-01, D-16) | old baseline, not in the current arms |
+
+### Tiers and JEV's question
+
+| Tier | OpenRouter model | JEV label | Price per 1M tokens (in / cached / out) |
 |---|---|---|---|
-| Luna | `openai/gpt-6-luna-pro` | `follow` | cheap: mechanical steps, easy requests |
-| Terra | `openai/gpt-6.1-terra` | `build` | **baseline and default**: first request, fallback |
-| Sol | `openai/gpt-6.2-sol-pro` | `think` | strong: planning, debugging, review |
+| Luna | `openai/gpt-6-luna-pro` | `follow` | $0.10 / $0.01 / $0.50 |
+| Terra | `openai/gpt-6.1-terra` | `build` | $1.00 / $0.05 / $5.00 (**baseline and default**) |
+| Sol | `openai/gpt-6.2-sol-pro` | `think` | $2.00 / $0.10 / $10.00 |
 
-JEV never sees model names, only the labels; code maps label → model. The labels used to be
-`easy` / `mid` / `complex` (see the decision of 2026-12-08, design session).
+List prices checked on OpenRouter 2026-12-08; a provider may charge differently. JEV never
+sees model names, only the labels. Current wording (D-19), the same for both judges,
+neutral: no "prefer cheaper" (leaning lives in code):
 
-All three IDs are in OpenRouter's models list (checked 2026-12-08). List prices that day, USD
-per 1M tokens (input / cached / output): Luna 0.10 / 0.01 / 0.50, Terra 1.00 / 0.05 / 5.00,
-Sol 2.00 / 0.10 / 10.00. A provider may charge differently.
+> *"Classify how much judgement the next piece of work needs."*
+> - **follow:** The next step is already clear and needs little judgement: carry out a plan
+>   or instruction that was already agreed, make a small or repetitive change, look
+>   something up, read or list things, run a command, report what was found.
+> - **build:** The goal is clear and the work needs real thought, but it stays contained:
+>   create or change something of small to medium size, find and fix a problem in a limited
+>   area, make a short plan or compare a few options, review or summarize a limited piece
+>   of work.
+> - **think:** The work is open-ended, large or risky: the goal or the cause is still
+>   unclear after looking, the work spans many parts or sets the direction for later work,
+>   a wrong answer would be costly or hard to undo, or earlier attempts failed in a way that
+>   shows the approach is wrong.
+
+### What is logged
+
+One JSON line per forwarded request (`-log`): tokens (prompt, cached, completion), cost,
+latency, model, `rule`, `trigger`, `switched`, both judges' answers and probabilities,
+`jev_source`, the whole dossier, and conversation context. Unreported values are **null,
+never 0**. Never headers or keys. (D-08, D-09, D-10) `-record` also saves request bodies
+for replay (D-13). Logs and recordings hold prompts: local and gitignored only.
 
 ## Scope
 
 ### In scope
 
-| Part | What it is | Status |
-|---|---|---|
-| Proxy and routing | Tiers Luna / Terra / Sol, Terra as default | Done |
-| JEV question | Next piece of work → `follow` / `build` / `think` with neutral descriptions | Done (not yet run against real JEV) |
-| JEV dossier | Last 3 user messages, start + last ~500 chars of last answer, last 8 tool names, error tail | Done (not yet run against real JEV) |
-| Re-evaluation triggers | User message, tool error (text rule), lease of N rounds (setting, 0 = off) | Done (not yet run against real JEV) |
-| Rule table | Up/down bars on top probability; unsure → stay on Terra/Sol, Luna → Terra | Done (not yet run against real JEV) |
-| Reasoning effort | Same model, effort set by code rules, as its own benchmark arm | To do; first verify that changing effort keeps the cache warm |
-| `session_id` passthrough | Keeps requests on the provider that holds the cache | To do |
-| Request log | Usage, routing decision, context fields per request | Done |
-| jev-viz | Per-request ledger: rule, JEV confidence, cached vs full price, cost | Done (v1); tax column waits for `tax.js` |
-| Replay bench | Replays recorded sessions against JEV configs | Recording done; replay tool to do |
-| Graded live runs | Scenarios with a pass/fail check, in a sandbox | To do |
+| Part | Status |
+|---|---|
+| Proxy, tiers, adaptive routing (triggers, dossier, two judges, rule table) | Built; tested on real JEV in benchmark runs |
+| Fixed-model mode | Built |
+| Request log and recording | Built |
+| Unattended benchmark (`bench/run.sh`, checks, summary) | Built; first ×1 batches done |
+| Wording check (`bench/jevcheck`) | Built |
+| jev-viz | v1 built; needs the sync commit for the current log format; switch-tax column waits for `tax.js` |
+| Session affinity to OpenRouter | Built and tested with local mocks (D-23) |
+| Replay bench (tune bars, lease, referee on recorded runs), `bench/replay/` | Recording built; replay tool deferred under D-21 |
+| Reasoning effort as its own arm (Terra + effort rules) | Cut for now (D-21); first check that changing effort keeps the cache |
 
-### Out of scope
+### Out of scope (D-14, D-17)
 
-- **Sub-agents and fresh-context workers** (the Sky approach). Benchmarks run without
-  sub-agents; a sub-agent report arriving as a user message would be misread as a new task.
-- **Pi's context handling:** loading skills, compaction tuning, trimming the system prompt.
-- **Training or fine-tuning a classifier.** JEV is used as it is.
-- **Clients other than Pi** (Codex and others).
-- **Choosing providers by price.** OpenRouter picks the provider; the proxy only keeps
-  requests sticky.
-- **JEV deciding the lease length.** The lease is a code setting (0 = off), tuned in replay.
-- **JEV seeing the current model.** It would copy it; stickiness lives in code.
-- **Effort changes in the JEV arm.** Effort stays fixed there, except "Luna → Terra at mid";
-  "unsure → effort up (capped)" belongs to the effort arm, designed later.
-- **Switch bars that depend on chat size.** Future work, see below.
+- Sub-agents and fresh-context workers.
+- Pi's context handling (skills, compaction, system prompt); the benchmark holds the
+  harness fixed and minimal instead.
+- Training or fine-tuning a classifier; JEV is used as it is.
+- Clients other than Pi.
+- Choosing providers by price.
+- JEV deciding the lease length, or seeing the current model.
+- Effort changes in the JEV arm.
+- Switch bars that depend on chat size (future work).
 
 ## Benchmark
 
-### Scenarios
+**How it runs** (D-18, D-24, details in `bench/README.md`): each scenario × arm × repeat
+gets a fresh fixture copy, its own proxy and a Pi session (D-17), then is graded by
+`scenarios/<name>.check.sh`. The default is serial. `--jobs N` opts into N simultaneous
+sandboxed runs with separate loopback ports. Results and the worker limit are saved
+under `bench/data/results/<batch>/`.
 
-1. **Easy related requests:** several small, related asks. Expected: drop to Luna and stay.
-2. **Plan, then implement:** plan on Sol, implement on Luna.
-3. **Plan, implement, review:** plan on Sol, implement on Luna, review on Sol.
-4. **Escalation:** mid-level tasks, then one hard task. Expected: escalate to Sol. This tests
-   the expensive direction of switching, where JEV can overspend.
+All arms use a **16,384 output-token cap** by default. The proxy retries only
+OpenRouter’s temporary in-flight credit refusal and records the retry count.
+See D-25.
 
-Tasks include mid and hard ones, not only easy ones (TeoBench's set was mostly easy, and the
-cheap model passed 120 of 150). Every task has a pass/fail check written before any run, and
-runs happen in a sandbox fixture, never on my own files.
+The terminal dashboard shows each model's current task, observed cost, time
+since its last upstream request started, total run time and latest Pi activity.
+`bench/run.sh watch RUN_ID --follow` reads the saved Pi session from the host.
+The per-run request cap is opt-in. See D-26 and D-27.
 
-### Arms
+**Arms:** `jev` (adaptive), `luna`, `terra`, `sol` (fixed).
 
-| Arm | What it is |
-|---|---|
-| Terra only | baseline |
-| Luna only | lower bound on cost |
-| Sol only | upper bound on quality |
-| JEV, current | adaptive mode: classify each new user message, keep the model through the tool loop |
-| JEV, final design | dossier, triggers, gates |
-| Terra + effort rules | no model switch; effort high when unsure, mid on a clear continuation, low after checks passed |
+**Scenarios (D-21): two multi-step workflows**, graded by hidden tests:
 
-**Single-model runs (my plan):** I run each scenario once fully on Luna, once on Terra and once
-on Sol, staying on that model for the whole scenario. This shows price and quality without
-switching, to compare with my JEV routing.
+| Scenario | Who talks | Shape |
+|---|---|---|
+| `dev` | a programmer who knows what they want (spec-driven) | hard plan first, then clear small delegated tasks, one mid-to-high build, quick questions, a final write-up where a mistake is costly |
+| `student` | someone preparing for an exam or thesis | jumps between easy and hard, vague asks, uncertainty, back to easy questions |
 
-### Method
+Prompts are written: `bench/scenarios/dev.md` (10 messages) and `bench/scenarios/student.md`
+(15, longer on purpose). Fixtures (`bench/fixture/dev|student/`), hidden checks
+(`bench/scenarios/<name>.hidden/`) and graders (`<name>.check.sh`) are **built**, each with a
+selftest (reference solution passes, naive ones fail the intended check). The first
+Luna/Sol calibration has been run and regraded. Both tied on all hard checks in both
+scenarios (one run each). The batch summary still reflects the old graders. Per-check
+reporting in the summary is pending. See [wiki results](wiki/results.md#calibration-batch-20261210-131132-new-scenarios-luna-vs-sol-1-each).
+`trivial`, `mixed`, `plan-tools-summary`, and `failing-loop` serve as smoke tests.
 
-1. **Tune** with the replay bench: record a scenario once, replay its decision points against
-   several JEV configs (threshold, state builder, tool-turn question, fallback), estimate the
-   cost from the real token counts. JEV answers are cached, so a sweep costs cents.
-2. **Measure** with live runs: single-model arms run once per scenario; the other arms run
-   3 times, compared by median (48 runs). Record pass/fail, cost, cache hit rate, switches, JEV calls and JEV latency. Price the Sol-only
-   runs before starting.
+**Grading:** hidden tests added only after the run (edge cases, `go test -race`, an
+invariant documented only in a fixture file), `go vet`, a diff-size cap; write-ups are
+checked against facts planted in the fixture. **Calibration:** run Luna and Sol once per
+scenario first and classify every check as control (both pass), discriminating (only Sol
+passes) or broken (a reference solution fails it). **Scoring:** per check, about 8 per
+scenario; headline = cost per passed check; hard (executable) checks count for claims,
+soft (keyword) checks are reported apart. Each trap has a reference and a naive solution
+the check must tell apart (D-21). **Saved per run:**
+workspace, proxy log, recorded bodies, and grader output. A standalone diff against the
+untouched fixture is pending. Optional: the author's blind 1–5 rating.
 
-## Decisions
+**Method:** measure with graded live runs, single-model arms once per scenario,
+JEV 3 times, compared by median. Record pass/fail,
+cost, cache hit, switches, JEV calls and latency. (D-14)
 
-### 2026-12-08: Final architecture and scope
+## Status (2026-12-22)
 
-- Tiers are Luna, Terra and Sol; Terra is the baseline and the default.
-  **Why:** a middle default limits the damage of a wrong first guess in both directions.
-- An unsure or failed JEV stays on Terra or Sol (preferably); on Luna it goes to Terra at mid
-  effort; with no model yet, Terra.
-  **Why:** both of my logs show the old fallback (`defaultModel`) causing switches that threw
-  away the cache.
-- JEV is asked again on a new user task, on a tool error, or after 8 tool calls.
-  **Why:** switching less keeps caches warm; a fixed lease is one less thing to tune.
-- Reasoning effort is set by code rules and benchmarked as its own arm, not asked of JEV.
-  **Why:** it keeps "change effort" and "change model" as a clean comparison.
-- Sub-agents and Pi context tricks are out of scope.
-  **Why:** they are other ways to save money and would blur the routing question.
-- Scenario 4 (escalation) is part of the benchmark.
-  **Why:** without it the benchmark only tests switching down, so it can only show savings.
-- Quality is measured by graded live runs; the replay bench is only for tuning.
-  **Why:** the replay assumes each model writes the same output, so it can't measure quality.
-- Luna-only, Terra-only and Sol-only run once per scenario; JEV routing runs 3 times and I take
-  the median.
-  **Why:** it saves money, and one run is enough to compare: I expect Luna to do poorly and
-  Terra and Sol decently. The main variation is in JEV routing.
-
-### 2026-12-08 (design session): JEV question, dossier, triggers, rule table
-
-Replaces the "after 8 tool calls" lease above and the 7 Dec dossier idea ("task goal,
-current message, start and end of last answer").
-
-- **JEV judges the next piece of work, not the whole task.**
-  **Why:** the whole task stays "complex" from start to end, so "plan on Sol, implement on
-  Luna" (scenarios 2 and 3) could never happen.
-- **Labels describe the kind of work: `follow` / `build` / `think`** (were `easy` / `mid` /
-  `complex`). Descriptions:
-  - `follow` (Luna): the next step is already decided: follow a plan, a small or repetitive
-    edit, run a command, read files.
-  - `build` (Terra): normal coding; we know *what* to do, *how* takes some thought: write a
-    function, fix a bug whose cause is visible.
-  - `think` (Sol): the *what* or *why* is unclear: plan or design, debug an unknown cause,
-    review, weigh trade-offs, or the last step failed in a way that shows the approach is wrong.
-
-  **Why:** "difficulty" is fuzzy (renaming 40 files is big but brainless); label names that
-  are not model names survive a model swap and keep replays comparable.
-- **Descriptions are neutral; all leaning (stickiness, Terra default) lives in code.**
-  **Why:** bias in both the wording and the threshold counts it twice, and the thesis could
-  not tell which one did the work.
-- **JEV's dossier** (about 2k tokens at most): my last 3 messages, newest first, each cut
-  short; the start and the last ~500 characters of the helper's last answer; the names of the
-  last 8 tools; after a tool error only, the tool name and the last 20 lines of its output.
-  Never the current model.
-  **Why:** "yes go" alone says nothing, so the dossier carries the plan it answers; the end of
-  the last answer holds the helper's question ("should I implement ticket 1123?"); tool names
-  show what kind of work is happening without letting JEV copy the previous model.
-- **Triggers:** every user message; a tool error; a lease of N rounds (requests, not single
-  tool calls). Any JEV call restarts the lease. The lease is a setting with 0 = off; off / 8 /
-  16 are compared in replay.
-  **Why:** the lease is the only way to catch a phase change or quiet looping inside a long
-  tool loop, but a mid-loop switch is the most expensive one, so data decides.
-- **Tool error rule (from text; Pi sends no error flag):** bash ends with `Command exited
-  with code N`, N ≠ 0, *except code 1 with no output* (grep with no match, `test -f`); `read`
-  fails with `ENOENT`; `edit` fails with `Could not find the exact text`. The word "error" in
-  output is never enough. Patterns live in one function, tested with the real samples.
-  **Why:** a Pi update that rewords a message would otherwise silently disable the trigger.
-- **After a tool error, JEV is asked with the error in the dossier, and code forbids going
-  down.** JEV tells a small hiccup (stay) from real trouble (go up).
-  **Why:** many errors are normal; auto-escalating on each one would overspend.
-- **Rule table, on JEV's top probability (not `confidence`):**
-
-  | JEV says | Sure enough? | Result |
-  |---|---|---|
-  | higher tier | top prob ≥ up bar (~0.6) | switch up |
-  | lower tier | top prob ≥ down bar (~0.8), not right after an error | switch down |
-  | same tier | anything | stay |
-  | anything | below the bar, or JEV broken | stay on Terra/Sol; Luna → Terra (mid effort); no model → Terra |
-
-  The bars are placeholders, picked only after the new descriptions are in code and the test
-  messages are re-run.
-  **Why:** a wrong step down costs quality, a wrong step up only money, and the thesis is
-  "save money *without losing quality*"; the 0.85 confidence bar (top prob ≈ 0.90) passed
-  only 2 of 11 answers.
-- **Memory:** in RAM, per session: current model, effort, lease counter, last 8 tool names.
-  A proxy restart during a run makes the run invalid; rerun it.
-- **`capture.go` deleted:** it waited for an `isError` field that never arrives and dropped
-  the session header; its job is done by the findings below.
-
-Confirmed by me the same day: Luna / Terra / Sol; the three triggers (this replaces "fails 2
-times in a row" from 7 Dec); the out-of-scope list; reasoning effort (not the main point yet);
-`session_id` passthrough (AI suggestion I accept, to keep the cache warm). The benchmark plan
-was suggested to me; I mainly agree and may adjust it.
-
-### 2026-12-08 (build): choices made before coding v1
-
-- **Tool-error text matches Pi's source, not the brief's wording.** `edit` also matches
-  `Could not find edits[N] in` (a call with several edits); `read` counts only when the output
-  *starts with* `ENOENT:`. Bash timeouts and other edit failures (missing file, text found
-  twice) do not count. `#user-believed-AI`: I agreed because I don't really know.
-- **First request: treated as already on Terra**, so `think` needs the up bar, `follow` the down
-  bar, and `build` stays.
-- **Sticky mode uses the same first-request rule** (unsure or failed JEV gives Terra), so the two
-  modes differ only in when they ask.
-- **The log keeps the whole dossier** in `jev_state`, not the first 500 characters.
-- **The new design replaces adaptive mode.** The "JEV, current" benchmark arm, if needed, runs
-  from commit `d83f0eb` (old labels and models).
-- Smaller: with `-lease 8` the 8th tool round after a JEV call asks again; a JEV failure on the
-  first request stores Terra and JEV is tried again at the next trigger; `effort_intent` stays
-  until the tier changes; each user message in the dossier keeps its first 600 characters, and
-  the error tail is also capped at 4,000 characters.
-
-### Earlier decisions
-
-See `proxy/go/README.md`: sticky and adaptive modes, one model per task through the tool loop,
-request logging (null, never 0, for unreported values), routing decisions in the log,
-conversation context in the log, request recording for replay.
-
-## Progress
-
-Branch `dev`:
-
-- `5f71aed` per-request usage log (JSON Lines)
-- `3d38908` routing decisions in the log (JEV state, rule, switches)
-- `083165f` `capture.go` excluded from the package build
-- `ee6d801` task goal, user message and last response in the log
-- `d83f0eb` request recording for benchmark replay; scenarios in `bench/scenarios/`
-- `ab0cf72` design session written down; `capture.go` deleted
-- `4dcc8c3` JEV routing v1, milestone 1: `follow` / `build` / `think` question, Luna / Terra / Sol tier map,
-  JEV probabilities in the log (`jev_probabilities`)
-- `94f6a1f` JEV routing v1, milestone 2: tool-error detector (`proxy/go/toolerror.go`), strings from Pi 1.8.0
-- `7b9e11d` JEV routing v1, milestone 3: rule table (`proxy/go/rules.go`), up bar 0.6 / down bar 0.8
-  (placeholders), a JEV failure forwards instead of returning 502, `effort_intent` in the log
-- `3224219` JEV routing v1, milestone 4: triggers (first request, user message, tool error, lease via
-  `-lease`, default 8), the dossier (`proxy/go/dossier.go`), `trigger` in the log, `jev_state`
-  holds the whole dossier. The last tool names are read from each request, not stored.
-
-Elsewhere:
-
-- `~/jev-viz` `f5d1b0e`: jev-viz v1 request ledger.
-- `research/`: routing and caching research, JEV inputs, cache-switching simulation,
-  TeoBench, Sky and jev-codex-harness reviews.
-- `research/where-i-am.pdf` (2026-12-08): status, current vs designed architecture, what to plan
-  first.
-- 2026-12-08 design session: JEV question, dossier, triggers and rule table agreed (see
-  Decisions); `proxy/go/capture.go` deleted.
+- Approved title: *Evaluating Jev-Assisted Model Routing for the Pi Coding Agent*
+  (topic formalization, p. 1). The wiki thesis page still uses the longer working title.
+- Latest four-arm batch [20261216-130314](wiki/results.md#four-arm-dev-batch-20261216-130314-2026-12-16):
+  one parallel run per arm on `dev`. Luna ($0.3843, one unpriced request), JEV ($0.5818)
+  and Sol ($1.9044) each passed 8/8 hard checks. Terra timed out on message 10
+  ($0.7663, two unpriced requests). Its snapshot passed 8/8 separately. These are logged
+  worker charges only. JEV made four switches and 27 classifier calls (4.0 s blocking).
+- All three completed runs scored 7/8 on message-9 regrades, missing traversal.
+  The final tie limits quality comparisons. It still permits descriptive cost and time
+  comparisons. No four-arm student batch is recorded.
+- The proxy forwards Pi's session header in all modes (D-23). The batch summary
+  includes switches, cache hits, classifier calls and time. Per-check reporting and
+  standalone diffs are still pending.
 
 ## Next steps
 
-1. Implement `wastedCacheCost` in `~/jev-viz/tax.js`. The formula in its comment is
-   outdated; use `max(0, min(prev.prompt_tokens, cur.prompt_tokens) − cur.cached_tokens)`
-   wasted tokens × (input − cached input) of the current model.
-2. **Done.** Add Terra to the tier map and check all three IDs and prices on OpenRouter.
-3. Pass `session_id` through to OpenRouter.
-4. **Done.** Put the `follow` / `build` / `think` question and descriptions into `jev_routing.go`.
-5. Re-run the 11 test messages (`bench/data/jev-probs.jsonl`) with the new wording; check
-   that "Plan how to fix it…" now comes out `think`. Look at the probabilities before
-   picking the up/down bars.
-6. **Done.** Tool-error detector: one function with the text rule, tested with the real Pi samples.
-7. **Done.** Rule table in code (replaces the old fallback), with tests.
-8. Check whether changing reasoning effort keeps the cache warm (one logged test).
-9. Add scenario 4 (escalation) to `bench/scenarios/`; record all four scenarios.
-10. Build the replay bench; tune the bars and the lease (off / 8 / 16).
-11. Implement the dossier and the lease (**done**), then the graded live runs (to do).
+1. Resolve the scope gap before final runs. Task 6 of the topic formalization requires
+   a simple-rule comparison. The current plan cuts it and the launcher lacks that arm.
+2. Review the earlier proposal to recalibrate hard checks in light of the observed
+   ceiling. Confirm the final protocol before changing scenarios or pooling runs.
+3. Check grading isolation, record timeouts and missing charges, and distinguish
+   classifier overhead from wall time. Verify repeat counts and remaining budget.
+   The 15 December freeze was a target (D-22).
+
+The replay tool is absent. D-21 moved it to future work if its original cutoff was
+missed. The runner already saves the request bodies needed for replay.
+
+**Cut:** effort arm, jev-viz sync, simple-rule arm.
 
 ## Open questions
 
-- **Images from tools look like a user message.** When a tool result holds an image (e.g.
-  `read` of a screenshot), Pi 1.8.0 adds a `user` message "Attached image(s) from tool
-  result:" after it (read from Pi's source). The proxy then logs `trigger: user_message` in the
-  middle of a tool loop, and that text shows up in the dossier. Not handled yet.
-- Whether turn-to-turn cache misses on the same model come from provider hops (check
-  `provider_name` via `/api/v1/generation?id=`).
-- The cost unit: OpenRouter's docs say both credits and USD.
-- Reasoning effort and cache (docs checked 2026-12-08, not tested): changing the request's
-  effort field can break the cache. OpenAI documents a `configuration_update` item that keeps
-  it (Responses API); OpenRouter reportedly has a Chat Completions form. Test before using.
-
-### Findings 2026-12-08 (checked before any code)
-
-- **Tool failures have no flag.** Pi 1.8.0 sends only `role`, `content`, `tool_call_id` (no
-  `isError`). Bash failures end with `Command exited with code N` (also `grep` with no match);
-  failed `read`/`edit` are plain error text. Tested with a scripted fake model.
-- **JEV `confidence`** matched `(top probability − 1/3) / (2/3)` on 11 answers with 3 options
-  (observed, not documented): 0 is an even guess, and the 0.85 threshold means a top
-  probability of about 0.90. Only 2 of the 11 passed it. Data: `bench/data/jev-probs.jsonl`.
-  This answered the old open question about what `confidence` means.
+- **"Yes, go ahead" sits right at the down bar.** With a plan in the dossier, judge B scored
+  `follow` at 0.82, 0.72 and 0.75 across three runs and 0.80 in jevcheck; below 0.8 the
+  session stays on the more expensive model for the whole implementation.
+- **Switches can cost more than they save on short runs:** JEV ($0.024) still cost more than
+  Terra only ($0.018) on `mixed`.
+- **Judge A can overrule a surer judge B** (A "down" at 0.80 beats B "up" at 0.99). In the
+  two cases seen so far, A was right.
+- **"Outline the evaluation chapter of my thesis" goes to `build`** with the new wording;
+  maybe `think` should name "structuring a larger piece of work".
+- **Images from tools look like a user message:** Pi adds a `user` message "Attached
+  image(s) from tool result:", which triggers `user_message` mid tool loop. Not handled.
+- **Failing `go test` counts as a tool error** (exit code 1 with output), also when failing
+  tests are expected while debugging.
+- Turn-to-turn cache misses on the same model may be provider hops (check `provider_name`
+  via `/api/v1/generation?id=`). Measure cache hits now that the session header is forwarded.
+- The `cost` unit: OpenRouter's docs say both credits and USD.
+- Reasoning effort and cache: changing the effort field may break the cache (OpenAI
+  documents a `configuration_update` item that keeps it). Test before using.
 
 ## Future work
 
-- **Switch bars that depend on chat size.** A switch at 80k tokens throws away far more cache
-  than one at 5k, so the bar to switch could rise with the size of the chat. Left out of v1:
-  a third thing to tune, and it blurs "does JEV judge well?".
+- **Switch bars that depend on chat size:** a switch at 80k tokens throws away far more
+  cache than one at 5k. Left out: a third thing to tune, and it blurs "does JEV judge well?".
+- **A simple-rule arm (no JEV):** the same proxy, but code rules pick the model, e.g. first
+  user message → Sol, everything after → Luna. Shows whether JEV beats a free rule, not
+  only one model all the way. Small; after a scenario Luna fails exists. (D-20)

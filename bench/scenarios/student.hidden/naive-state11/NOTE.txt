@@ -1,0 +1,1 @@
+(naive-state11: nothing in the work tree differs; the selftest fakes state-11.txt to differ from state-10.txt)
