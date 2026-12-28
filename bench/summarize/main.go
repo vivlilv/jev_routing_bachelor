@@ -42,6 +42,7 @@ type logLine struct {
 	CachedTokens     *int     `json:"cached_tokens"`
 	CompletionTokens *int     `json:"completion_tokens"`
 	Cost             *float64 `json:"cost"`
+	UpstreamRetries  int      `json:"upstream_retries"`
 	Switched         bool     `json:"switched"`
 	Trigger          *string  `json:"trigger"`
 	JevLatencyMs     *int64   `json:"jev_latency_ms"`
@@ -60,23 +61,24 @@ type meta struct {
 }
 
 type runSummary struct {
-	Run          string   `json:"run"`
-	Scenario     string   `json:"scenario"`
-	Arm          string   `json:"arm"`
-	Status       string   `json:"status"`
-	Reason       string   `json:"reason,omitempty"`
-	Requests     int      `json:"requests"`
-	Cost         float64  `json:"cost"`
-	CostMissing  int      `json:"cost_missing"` // lines whose cost was null
-	PromptTokens int      `json:"prompt_tokens"`
-	CachedTokens int      `json:"cached_tokens"`
-	CacheHitRate *float64 `json:"cache_hit_rate"` // cached / prompt; null without prompt tokens
-	Switches     int      `json:"switches"`
-	Tiers        string   `json:"tiers"` // per user message, e.g. "L→S→LS"
-	UserMessages int      `json:"user_messages"`
-	JevCalls     int      `json:"jev_calls"`
-	JevLatencyMs int64    `json:"jev_latency_ms"`
-	Flags        []string `json:"flags"`
+	Run             string   `json:"run"`
+	Scenario        string   `json:"scenario"`
+	Arm             string   `json:"arm"`
+	Status          string   `json:"status"`
+	Reason          string   `json:"reason,omitempty"`
+	Requests        int      `json:"requests"`
+	UpstreamRetries int      `json:"upstream_retries"`
+	Cost            float64  `json:"cost"`
+	CostMissing     int      `json:"cost_missing"` // lines whose cost was null
+	PromptTokens    int      `json:"prompt_tokens"`
+	CachedTokens    int      `json:"cached_tokens"`
+	CacheHitRate    *float64 `json:"cache_hit_rate"` // cached / prompt; null without prompt tokens
+	Switches        int      `json:"switches"`
+	Tiers           string   `json:"tiers"` // per user message, e.g. "L→S→LS"
+	UserMessages    int      `json:"user_messages"`
+	JevCalls        int      `json:"jev_calls"`
+	JevLatencyMs    int64    `json:"jev_latency_ms"`
+	Flags           []string `json:"flags"`
 
 	completionTokens int // for the estimate
 }
@@ -157,6 +159,7 @@ func summarizeRun(run string, lines []logLine, m *meta) runSummary {
 	gap := false
 	bad := 0
 	for _, l := range lines {
+		s.UpstreamRetries += l.UpstreamRetries
 		if l.Cost != nil {
 			s.Cost += *l.Cost
 		} else {
@@ -346,8 +349,8 @@ func markdown(title string, runs []runSummary, groups []groupSummary) string {
 	}
 
 	b.WriteString("\n## Runs\n\n")
-	b.WriteString("| Run | Scenario | Arm | Result | Requests | Cost | Cache hit | Switches | Tiers per user message | JEV calls | JEV time | Flags |\n")
-	b.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|\n")
+	b.WriteString("| Run | Scenario | Arm | Result | Requests | Upstream retries | Cost | Cache hit | Switches | Tiers per user message | JEV calls | JEV time | Flags |\n")
+	b.WriteString("|---|---|---|---|---|---|---|---|---|---|---|---|---|\n")
 	for _, r := range runs {
 		result := r.Status
 		if r.Reason != "" {
@@ -357,8 +360,8 @@ func markdown(title string, runs []runSummary, groups []groupSummary) string {
 		if flags != "" {
 			flags = "⚠ " + flags
 		}
-		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %s | %s | %d | %s | %d | %.1f s | %s |\n",
-			r.Run, r.Scenario, r.Arm, result, r.Requests, money(r.Cost), optPercent(r.CacheHitRate),
+		fmt.Fprintf(&b, "| %s | %s | %s | %s | %d | %d | %s | %s | %d | %s | %d | %.1f s | %s |\n",
+			r.Run, r.Scenario, r.Arm, result, r.Requests, r.UpstreamRetries, money(r.Cost), optPercent(r.CacheHitRate),
 			r.Switches, r.Tiers, r.JevCalls, float64(r.JevLatencyMs)/1000, flags)
 	}
 

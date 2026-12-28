@@ -24,16 +24,18 @@ import (
 // proxy holds everything the handler needs. The three fields that touch the
 // outside world (classify, upstream, client) are injected so tests can swap in fakes.
 type proxy struct {
-	mode        routingMode
-	lease       int    // ask JEV again after this many tool rounds; 0 = off
-	tier        string // fixed mode only: the tier every request goes to
-	store       *sessionStore
-	classify    func(ctx context.Context, task string) (jevAnswer, error)
-	upstream    string // OpenRouter chat completions URL
-	upstreamKey string // optional OpenRouter key; if set it replaces Pi's Authorization (so Pi can run with a dummy key)
-	client      *http.Client
-	logger      *requestLogger   // nil = no request log
-	recorder    *requestRecorder // nil = don't save request bodies
+	mode            routingMode
+	lease           int    // ask JEV again after this many tool rounds; 0 = off
+	tier            string // fixed mode only: the tier every request goes to
+	store           *sessionStore
+	classify        func(ctx context.Context, task string) (jevAnswer, error)
+	upstream        string // OpenRouter chat completions URL
+	upstreamKey     string // optional OpenRouter key; if set it replaces Pi's Authorization (so Pi can run with a dummy key)
+	outputCap       int
+	retryCreditHold bool
+	client          *http.Client
+	logger          *requestLogger   // nil = no request log
+	recorder        *requestRecorder // nil = don't save request bodies
 }
 
 func main() {
@@ -45,12 +47,17 @@ func main() {
 	lease := flag.Int("lease", 8, "adaptive mode: ask JEV again after this many tool rounds (0 = off)")
 	port := flag.Int("port", 9999, "loopback port (0 selects a free port)")
 	readyFile := flag.String("ready-file", "", "publish the bound address in this file after listening")
+	outputCap := flag.Int("max-output-tokens", 0, "cap upstream completion tokens (0 keeps the client's limit)")
+	retryCreditHold := flag.Bool("retry-credit-hold", false, "retry temporary OpenRouter in-flight credit rejections")
 	flag.Parse()
 	if *lease < 0 {
 		log.Fatalf("-lease must be 0 or more, got %d", *lease)
 	}
 	if *port < 0 || *port > 65535 {
 		log.Fatalf("-port must be between 0 and 65535, got %d", *port)
+	}
+	if *outputCap < 0 {
+		log.Fatalf("-max-output-tokens must be 0 or more, got %d", *outputCap)
 	}
 	tier, err := fixedTier(routingMode(*mode), *tierName)
 	if err != nil {
@@ -82,10 +89,12 @@ func main() {
 		classify: func(ctx context.Context, task string) (jevAnswer, error) {
 			return classifyTask(ctx, jevKey, task)
 		},
-		upstream:    "https://openrouter.ai/api/v1/chat/completions",
-		upstreamKey: os.Getenv("openrouter_api_key"),
-		client:      http.DefaultClient,
-		logger:      reqLog,
+		upstream:        "https://openrouter.ai/api/v1/chat/completions",
+		upstreamKey:     os.Getenv("openrouter_api_key"),
+		outputCap:       *outputCap,
+		retryCreditHold: *retryCreditHold,
+		client:          http.DefaultClient,
+		logger:          reqLog,
 	}
 	if *recordDir != "" {
 		p.recorder = &requestRecorder{dir: *recordDir}
@@ -305,6 +314,9 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	payload["model"] = json.RawMessage(modelJSON)
+	if p.outputCap > 0 {
+		capOutputTokens(payload, p.outputCap)
+	}
 	body, err = json.Marshal(payload)
 	if err != nil {
 		log.Printf("marshal request: %v", err)
@@ -352,7 +364,9 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	rec.TaskGoal, rec.UserMessage, rec.LastResponse = conversationContext(messages)
 	rec.Switched, rec.TurnsSinceSwitch = p.store.recordForward(sessionID, model)
 	start := time.Now()
-	resp, err := p.client.Do(req)
+	log.Printf("upstream_start %s %s", start.UTC().Format(time.RFC3339Nano), model)
+	resp, retries, err := p.sendUpstream(req)
+	rec.UpstreamRetries = retries
 	if err != nil {
 		log.Printf("upstream request: %v", err)
 		rec.LatencyMs = time.Since(start).Milliseconds()
@@ -368,6 +382,9 @@ func (p *proxy) handle(w http.ResponseWriter, r *http.Request) {
 	// 5. relay status + body
 	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
 		w.Header().Set("Content-Type", contentType)
+	}
+	if retryAfter := resp.Header.Get("Retry-After"); retryAfter != "" {
+		w.Header().Set("Retry-After", retryAfter)
 	}
 	w.Header().Set("X-Routed-Model", model) // for Pi to display chosen model
 	w.WriteHeader(resp.StatusCode)

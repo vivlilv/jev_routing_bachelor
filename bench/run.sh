@@ -38,6 +38,7 @@ usage: bench/run.sh --scenarios A,B --arms jev,luna,terra,sol [options]
   --max-cost USD        stop the batch once this batch's logs cost more than this
   --prompt-timeout SEC  per message; the run is aborted after it (default 600)
   --max-requests N      optional per-run request cap (0 disables it, the default)
+  --max-output-tokens N upstream output cap shared by all arms (default 16384)
   --dry-run             print the plan and the exact commands, run nothing
   --yes                 don't ask before starting
   --no-sandbox          run Pi without bench/pi-sandbox.sh (Pi can then see your home folder)
@@ -53,7 +54,7 @@ fi
 
 # ---------- arguments ----------
 scenarios="" arms_arg="" repeats=1 lease="" max_cost="" dry=0 yes=0
-prompt_timeout=600 max_requests=0 sandbox=1 jobs=1
+prompt_timeout=600 max_requests=0 max_output_tokens=16384 sandbox=1 jobs=1
 while (($#)); do
   case "$1" in
     --scenarios) scenarios=${2:?}; shift 2 ;;
@@ -64,6 +65,7 @@ while (($#)); do
     --max-cost) max_cost=${2:?}; shift 2 ;;
     --prompt-timeout) prompt_timeout=${2:?}; shift 2 ;;
     --max-requests) max_requests=${2:?}; shift 2 ;;
+    --max-output-tokens) max_output_tokens=${2:?}; shift 2 ;;
     --dry-run) dry=1; shift ;;
     --yes) yes=1; shift ;;
     --no-sandbox) sandbox=0; shift ;;
@@ -87,6 +89,7 @@ done
 [[ -z $max_cost || $max_cost =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--max-cost must be a number like 1.00"
 [[ $prompt_timeout =~ ^[1-9][0-9]*$ ]] || die "--prompt-timeout must be seconds"
 [[ $max_requests =~ ^(0|[1-9][0-9]*)$ ]] || die "--max-requests must be a nonnegative integer"
+[[ $max_output_tokens =~ ^[1-9][0-9]*$ ]] || die "--max-output-tokens must be a positive number"
 for tool in go pi timeout git setsid pkill python3; do
   command -v "$tool" >/dev/null || die "$tool not found in PATH"
 done
@@ -98,9 +101,10 @@ fi
 # proxy flags for an arm
 proxy_args_for() {
   case "$1" in
-    jev) echo "-mode=adaptive${lease:+ -lease $lease}" ;;
-    *) echo "-mode=fixed -tier $1" ;;
+    jev) printf '%s ' "-mode=adaptive${lease:+ -lease $lease}" ;;
+    *) printf '%s ' "-mode=fixed -tier $1" ;;
   esac
+  echo "-max-output-tokens $max_output_tokens -retry-credit-hold"
 }
 
 # Pi's command for one message, minus the message (per-call --session-id, so
@@ -261,13 +265,13 @@ json_str() { # minimal JSON string escaping for our own short texts
 }
 
 # fields of the current run, read by write_meta
-scenario="" arm="" rep=0 sid="" status="" reason=""
+scenario="" arm="" rep=0 sid="" status="" reason="" run_started=0
 write_meta() {
   status=$1 reason=$2
   cat >"$data/runs/$run.meta.json.tmp" <<EOF
 {"run": $(json_str "$run"), "batch": $(json_str "$batch"), "scenario": $(json_str "$scenario"),
  "arm": $(json_str "$arm"), "repeat": $rep, "status": $(json_str "$status"), "reason": $(json_str "$reason"),
- "prompts": ${prompt_count[$scenario]}, "session_id": $(json_str "$sid"),
+ "prompts": ${prompt_count[$scenario]}, "session_id": $(json_str "$sid"), "started_at": $run_started,
  "proxy_args": $(json_str "$(proxy_args_for "$arm")")}
 EOF
   mv -f "$data/runs/$run.meta.json.tmp" "$data/runs/$run.meta.json"
@@ -405,14 +409,24 @@ mkdir "$results"
 printf '{"jobs": %s}\n' "$jobs" >"$results/batch.json"
 declare -a batch_logs=()
 declare -A workers=()
-started=0 stop_reason="" next_progress=0
+started=0 stop_reason="" dashboard=0 dashboard_open=0
+if [[ -t 1 && ${TERM:-dumb} != dumb ]]; then dashboard=1; fi
+
+close_dashboard() {
+  if ((dashboard_open)); then
+    printf '\033[?1049l'
+    dashboard_open=0
+  fi
+}
 
 start_run() {
+  close_dashboard
   run=$scenario-$arm-$(date +%Y%m%d-%H%M%S)
   if [[ -e $data/runs/$run.out || -e $data/work/$run ]]; then
     run=$scenario-$arm-$(date +%Y%m%d-%H%M%S%N)
   fi
   sid=$(cat /proc/sys/kernel/random/uuid)
+  run_started=$(date +%s)
   local log=$data/runs/$run.jsonl
   mkdir "$data/runs/$run.out"
   (umask 077; : >"$log")
@@ -427,7 +441,7 @@ start_run() {
     run_one
     printf '%s: %s%s  $%s  %s requests\n' "$run" "$status" \
       "${reason:+ ($reason)}" "$("$bin/summarize" -cost "$log")" "$(log_lines "$log")"
-  ) &
+  ) >"$data/runs/$run.out/result" 2>&1 &
   workers[$!]=$run
 }
 
@@ -435,7 +449,9 @@ reap_workers() {
   local pid
   for pid in "${!workers[@]}"; do
     if ! kill -0 "$pid" 2>/dev/null; then
+      close_dashboard
       wait "$pid" || true
+      cat "$data/runs/${workers[$pid]}.out/result"
       unset 'workers[$pid]'
     fi
   done
@@ -443,6 +459,7 @@ reap_workers() {
 
 stop_workers() {
   local pid
+  close_dashboard
   (("${#workers[@]}")) || return 0
   printf '%s\n' "${stop_reason:-batch scheduler exited}" >"$results/stop-reason"
   for pid in "${!workers[@]}"; do kill -TERM "$pid" 2>/dev/null || true; done
@@ -458,11 +475,22 @@ poll_batch() {
   if [[ -z $stop_reason ]] && over_budget; then
     stop_reason="batch cost passed \$$max_cost"
   fi
-  if [[ -z $stop_reason ]] && ((${#workers[@]} && SECONDS >= next_progress)); then
-    next_progress=$((SECONDS + 5))
-    python3 "$bench/observe.py" progress "$data" "${workers[@]}" ||
+}
+
+wait_for_progress() {
+  if [[ -z $stop_reason ]] && ((dashboard && ${#workers[@]})); then
+    if ((!dashboard_open)); then
+      printf '\033[?1049h'
+      dashboard_open=1
+    fi
+    if ! python3 "$bench/observe.py" progress --dashboard "$data" "${workers[@]}"; then
+      close_dashboard
+      dashboard=0
       printf 'run.sh: progress display failed; batch is still running\n' >&2
+    fi
   fi
+  sleep 1
+  poll_batch
 }
 
 trap stop_workers EXIT
@@ -472,8 +500,7 @@ for scenario in "${scenario_list[@]}"; do
     for ((rep = 1; rep <= repeats; rep++)); do
       poll_batch
       while [[ -z $stop_reason ]] && (("${#workers[@]}" >= jobs)); do
-        sleep 1
-        poll_batch
+        wait_for_progress
       done
       [[ -z $stop_reason ]] || break 3
       start_run
@@ -481,9 +508,9 @@ for scenario in "${scenario_list[@]}"; do
   done
 done
 while [[ -z $stop_reason ]] && (("${#workers[@]}")); do
-  sleep 1
-  poll_batch
+  wait_for_progress
 done
+close_dashboard
 if [[ -n $stop_reason ]]; then
   echo "Stopped: $stop_reason after starting $started of $total_runs runs."
   stop_workers

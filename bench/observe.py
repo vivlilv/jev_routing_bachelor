@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import stat
 import time
+import unicodedata
 
 
 def decode(line):
@@ -74,14 +75,18 @@ def session_events(entry):
             yield {"toolResult": "output"}.get(role, role), block["text"]
 
 
-def last_activity(stream, started, now):
-    # Only inspect the recent tail. Pi can store large tool results in a single line.
+def tail_lines(stream, limit):
     size = stream.seek(0, os.SEEK_END)
-    start = max(0, size - 256 * 1024)
+    start = max(0, size - limit)
     stream.seek(start)
     if start:
         stream.readline(size - start)
-    for line in reversed(stream.read(size - stream.tell()).splitlines()):
+    return reversed(stream.read(size - stream.tell()).splitlines())
+
+
+def last_activity(stream, started):
+    # Pi can store large tool results in a single line.
+    for line in tail_lines(stream, 256 * 1024):
         entry = decode(line)
         if entry.get("type") != "message" or entry["message"].get("role") != "assistant":
             continue
@@ -89,18 +94,59 @@ def last_activity(stream, started, now):
         if stamp < started:
             break
         for label, detail in reversed(list(session_events(entry))):
-            action = detail if label == "tool" else f"{label} response"
-            return f"{brief(action, 72)} ({max(0, int(now - stamp))}s ago)"
-    return "waiting for Pi activity"
+            return f"{label.capitalize()} · {brief(detail, 120)}"
+    return "Waiting for Pi activity"
 
 
-def progress(data, runs):
+def last_request(out, completed):
+    # The usage log is appended after the response. The proxy also logs the
+    # dispatch immediately so the clock can include an in-flight request.
+    try:
+        with (out / "proxy.log").open("rb") as stream:
+            for line in tail_lines(stream, 16 * 1024):
+                marker = re.search(rb"\bupstream_start (\S+) (\S+)$", line)
+                if marker:
+                    stamp, model = (part.decode("ascii") for part in marker.groups())
+                    return datetime.fromisoformat(stamp).timestamp(), model
+    except FileNotFoundError:
+        pass
+    if "ts" in completed:
+        return datetime.fromisoformat(completed["ts"]).timestamp(), completed.get("model", "")
+    return None, ""
+
+
+def duration(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}h {minutes:02}m"
+    if minutes:
+        return f"{minutes}m {seconds:02}s"
+    return f"{seconds}s"
+
+
+def fit(text, width):
+    """Clip to terminal cells so a row never wraps."""
+    cells = 0
+    for index, char in enumerate(text):
+        size = 0 if unicodedata.combining(char) else 1 + (unicodedata.east_asian_width(char) in ("W", "F"))
+        cells += size
+        if cells >= width:
+            return text[:index] + "…"
+    return text
+
+
+def progress_rows(data, runs, wide):
     now = time.time()
+    rows = []
     for run in sorted(runs):
         info = metadata(data, run)
         out = data / "runs" / f"{run}.out"
-        phase, step, baseline, start, task = (out / "progress").read_text().split("\n", 4)
-        started = int(start)
+        phase, step, _, started, task = (out / "progress").read_text().split("\n", 4)
+        current, total = map(int, step.split("/"))
+        completed = current - (phase == "message")
+        filled = completed * 10 // total if total else 0
+        bar = f"[{'█' * filled}{'░' * (10 - filled)}]"
         count, cost, last = 0, 0.0, {}
         with (data / "runs" / f"{run}.jsonl").open("rb") as log:
             for line in log:
@@ -109,22 +155,53 @@ def progress(data, runs):
                     count += 1
                     cost += row.get("cost") or 0
                     last = row
-        model = brief((last.get("model") or info["arm"]).rsplit("/", 1)[-1], 48)
-        warning = " · 80+ requests" if count >= 80 else ""
-        status = f" · HTTP {last['status']}" if last.get("status") else ""
+        requested, model = last_request(out, last)
+        arm = info["arm"]
+        label = arm.title()
+        if arm == "jev":
+            tier = model.rsplit("/", 1)[-1].removesuffix("-pro").rsplit("-", 1)[-1]
+            label = f"JEV → {brief(tier.title(), 9)}" if tier else "JEV"
+        age = f"{duration(now - requested)} ago" if requested is not None else "—"
+        elapsed = duration(now - info.get("started_at", int(started)))
+        money = f"${cost:.4f}"
+        if wide:
+            stats = [f" {label:<15} {bar} {step:>5}  {money:>9}  {age:>13}  {elapsed:>8}"]
+        else:
+            stats = [f" {label}  {bar} {step}", f" {money} · Last {age} · Run {elapsed}"]
+        detail = f"Task {current} · {brief(task, 140)}" if phase == "message" else phase.capitalize()
         if phase == "message":
             stream = open_session(data, run, info)
-            activity = "waiting for Pi session"
+            activity = "Waiting for Pi session"
             if stream is not None:
                 with stream:
-                    activity = last_activity(stream, started, now)
-            position = f"message {step} · {brief(task, 90)}"
-            requests = f"{max(0, count - int(baseline))} this message / {count} total"
-            details = f" · {activity}"
+                    activity = last_activity(stream, int(started))
         else:
-            position, requests, details = f"{phase} ({step})", f"{count} total", ""
-        print(f"  {run} · {model} · {position} · {max(0, int(now - started))}s"
-              f" · {requests} requests · ${cost:.4f}{status}{warning}{details}")
+            activity = ""
+        warning = f" · {count} requests" if count >= 80 else ""
+        stats += [f"   {detail}", f"   {activity}" if activity else "", f"   {run}{warning}"]
+        rows.append([line for line in stats if line])
+    return rows
+
+
+def progress(data, runs, dashboard):
+    columns, height = os.get_terminal_size() if dashboard else (80, 999)
+    wide = columns >= 72
+    header = f"BENCHMARK · {len(runs)} active"
+    lines = [header, ""]
+    if wide:
+        lines.append(" MODEL           TASK PROGRESS           COST   LAST REQUEST  RUN TIME")
+    all_rows = progress_rows(data, runs, wide)
+    for index, rows in enumerate(all_rows):
+        # Leave space for the hidden-run count at the bottom of short terminals.
+        if len(lines) + len(rows) + 2 > height:
+            lines.append(f" +{len(all_rows) - index} more active runs")
+            break
+        lines.extend(rows)
+    frame = "\n".join(fit(line, max(1, columns - 1)) for line in lines[:height])
+    if dashboard:
+        print(f"\x1b[H{frame}\x1b[J", end="", flush=True)
+    else:
+        print(frame)
 
 
 def finished(info):
@@ -170,6 +247,7 @@ def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     live = commands.add_parser("progress")
+    live.add_argument("--dashboard", action="store_true")
     live.add_argument("data", type=Path)
     live.add_argument("runs", nargs="+")
     chat = commands.add_parser("watch", prog="bench/run.sh watch")
@@ -178,7 +256,7 @@ def main():
     chat.add_argument("--follow", action="store_true", help="wait for new messages")
     args = parser.parse_args()
     if args.command == "progress":
-        progress(args.data, args.runs)
+        progress(args.data, args.runs, args.dashboard)
     else:
         watch(args.data, args.run, args.follow)
 

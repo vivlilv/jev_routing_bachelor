@@ -30,6 +30,7 @@ type logRecord struct {
 	CompletionTokens *int     `json:"completion_tokens"`
 	Cost             *float64 `json:"cost"` // unit unresolved: see README "Request logging"
 	LatencyMs        int64    `json:"latency_ms"`
+	UpstreamRetries  int      `json:"upstream_retries"` // attempts after a temporary in-flight credit rejection
 
 	// Routing decision. The jev_* fields are null when JEV was not called.
 	JevState           *string  `json:"jev_state"` // the whole dossier JEV saw

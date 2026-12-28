@@ -4,7 +4,7 @@
 > source of truth for agents and for me. **History is in `DECISIONS.md`**: read it only to
 > understand *why* something is this way, never as the plan. `D-xx` links point there.
 > Terms: `GLOSSARY.md`. How to run: `README.md`, `bench/README.md`.
-> Last updated 2026-12-14.
+> Last updated 2026-12-22.
 
 ## Vision
 
@@ -23,7 +23,8 @@ switch rarely and on purpose. (`research/cache-switching.html`)
 ## The three core parts
 
 1. **Router proxy** (`proxy/go`). Pi sends its full request to the proxy, which replaces
-   `model` and forwards everything else unchanged to OpenRouter.
+   `model` and forwards the request to OpenRouter. Benchmark runs also apply a
+   shared output-token cap (D-25).
 2. **JEV decision layer.** On a trigger, JEV gets a compact view of the conversation and
    answers `follow` / `build` / `think` with probabilities; plain code decides.
 3. **Measurement.** A per-request log, the jev-viz viewer (`~/jev-viz`), the unattended
@@ -43,7 +44,7 @@ Pi ──full request──► Go proxy ──same request, "model" replaced─�
 ```
 
 - **The judge and the worker are separate.** JEV sees only a compact view; the model
-  always gets the full, unchanged request.
+  gets the full conversation and tool definitions.
 - **JEV answers, code decides.** Bars, gates and fallbacks are plain, tested code. (D-15)
 
 ### How a model is chosen (`-mode=adaptive`)
@@ -154,14 +155,18 @@ gets a fresh fixture copy, its own proxy and a Pi session (D-17), then is graded
 sandboxed runs with separate loopback ports. Results and the worker limit are saved
 under `bench/data/results/<batch>/`.
 
-The launcher prints per-run task progress, request counts, observed cost and
-recent Pi activity. `bench/run.sh watch RUN_ID --follow` reads the saved Pi session
-from the host. The per-run request cap is opt-in. The per-message timeout and
-optional batch cost cutoff still apply. See D-26.
+All arms use a **16,384 output-token cap** by default. The proxy retries only
+OpenRouter’s temporary in-flight credit refusal and records the retry count.
+See D-25.
+
+The terminal dashboard shows each model's current task, observed cost, time
+since its last upstream request started, total run time and latest Pi activity.
+`bench/run.sh watch RUN_ID --follow` reads the saved Pi session from the host.
+The per-run request cap is opt-in. See D-26 and D-27.
 
 **Arms:** `jev` (adaptive), `luna`, `terra`, `sol` (fixed).
 
-**Scenarios (D-21): two, about 10 user messages each**, graded by hidden tests:
+**Scenarios (D-21): two multi-step workflows**, graded by hidden tests:
 
 | Scenario | Who talks | Shape |
 |---|---|---|
@@ -192,26 +197,31 @@ untouched fixture is pending. Optional: the author's blind 1–5 rating.
 JEV 3 times, compared by median. Record pass/fail,
 cost, cache hit, switches, JEV calls and latency. (D-14)
 
-## Status (2026-12-14)
+## Status (2026-12-22)
 
-- The adaptive and fixed modes have run end to end. All proxy modes forward Pi’s
-  session header to OpenRouter, and the proxy race tests pass (D-23).
-- Latest results, `mixed`, ×1 each, all passed: Luna $0.009 · Terra $0.018 · **JEV $0.024**
-  (T→T→T→L→L→T) · Sol $0.101. `trivial`: JEV $0.0009 (went to Luna).
-- **On `mixed`, Luna alone passes,** so routing can at best match Luna only. A scenario Luna
-  fails is needed to show where routing pays off.
+- Approved title: *Evaluating Jev-Assisted Model Routing for the Pi Coding Agent*
+  (topic formalization, p. 1). The wiki thesis page still uses the longer working title.
+- Latest four-arm batch [20261216-130314](wiki/results.md#four-arm-dev-batch-20261216-130314-2026-12-16):
+  one parallel run per arm on `dev`. Luna ($0.3843, one unpriced request), JEV ($0.5818)
+  and Sol ($1.9044) each passed 8/8 hard checks. Terra timed out on message 10
+  ($0.7663, two unpriced requests). Its snapshot passed 8/8 separately. These are logged
+  worker charges only. JEV made four switches and 27 classifier calls (4.0 s blocking).
+- All three completed runs scored 7/8 on message-9 regrades, missing traversal.
+  The final tie limits quality comparisons. It still permits descriptive cost and time
+  comparisons. No four-arm student batch is recorded.
+- The proxy forwards Pi's session header in all modes (D-23). The batch summary
+  includes switches, cache hits, classifier calls and time. Per-check reporting and
+  standalone diffs are still pending.
 
 ## Next steps
 
-Code freeze: end of 2026-12-15 (D-22). Budget for live runs ≈ $15.
-
-1. Revise and recalibrate the hard steps that failed to separate Luna from Sol.
-2. Finish per-check reporting and diff capture. Include cost per passed hard check and
-   summarize the logged upstream and JEV latency. The launcher already records requests,
-   preserves workspaces and captures grader output. Run model-generated code in isolation
-   during grading as well as during Pi calls.
-3. Check the complete grading and reporting path on a small run before starting the
-   final batches.
+1. Resolve the scope gap before final runs. Task 6 of the topic formalization requires
+   a simple-rule comparison. The current plan cuts it and the launcher lacks that arm.
+2. Review the earlier proposal to recalibrate hard checks in light of the observed
+   ceiling. Confirm the final protocol before changing scenarios or pooling runs.
+3. Check grading isolation, record timeouts and missing charges, and distinguish
+   classifier overhead from wall time. Verify repeat counts and remaining budget.
+   The 15 December freeze was a target (D-22).
 
 The replay tool is absent. D-21 moved it to future work if its original cutoff was
 missed. The runner already saves the request bodies needed for replay.

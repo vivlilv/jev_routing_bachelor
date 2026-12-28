@@ -39,7 +39,9 @@ Rules for this file:
 
 | D-23 | 2026-12-14 | Forward the Pi session header to OpenRouter in all modes | Current |
 | D-24 | 2026-12-14 | Opt-in parallel benchmark jobs | Current |
+| D-25 | 2026-12-14 | Shared benchmark output cap and temporary credit retries | Current |
 | D-26 | 2026-12-14 | Benchmark progress and optional request cap | Current |
+| D-27 | 2026-12-14 | Live terminal benchmark dashboard | Current |
 
 ---
 
@@ -468,6 +470,23 @@ the other parts of D-14 stand.)
 - The batch records the configured number of jobs. Use serial batches when measuring
   latency without contention from other runs on the same machine.
 
+## D-25 · 2026-12-14 · Shared output cap and temporary credit retries
+
+**Status:** Current. Extends the benchmark runner in D-18 and D-24.
+
+- The unattended benchmark defaults to a 16,384-token output cap in all arms.
+  `--max-output-tokens` sets the cap for the entire batch. The proxy preserves
+  lower request limits and leaves the conversation intact.
+- The proxy retries only OpenRouter HTTP 402 with reason
+  `in_flight_budget_exhausted`, using `Retry-After` when supplied. It allows up to
+  three retries within a four-minute retry window. Each retry reuses the already
+  chosen model, request body and session ID. The log counts retries on one Pi turn.
+- **Why:** recorded opening requests asked for up to 128,000 completion tokens.
+  OpenRouter declined requests in a four-worker batch and in an earlier serial
+  JEV run when its temporary credit holds filled up. The largest observed
+  completion in the inspected `dev` runs was 9,865 tokens. The new cap gives that
+  workload headroom and asks for a smaller hold. Live verification is pending.
+
 ## D-26 · 2026-12-14 · Benchmark progress and optional request cap
 
 **Status:** Current. Extends D-18 and D-24.
@@ -481,3 +500,15 @@ the other parts of D-14 stand.)
 - Both Luna and Terra reached the final review in batch `20261214-133219` before
   the old cap stopped them. The viewer makes it possible to inspect that work
   while the run is still in progress.
+
+## D-27 · 2026-12-14 · Live terminal benchmark dashboard
+
+**Status:** Current. Refines the progress display from D-26.
+
+- Refresh a single dashboard in terminals. Show the current task, completed-task
+  progress, cost, last upstream request age, total run time and latest Pi activity.
+  Keep run outcomes and the batch summary in the terminal scrollback.
+- Record a request-start timestamp in the proxy diagnostic log before dispatch,
+  so the dashboard can show an in-flight request before usage is recorded.
+- Redirected output contains run starts, outcomes and the summary. Use
+  `bench/run.sh watch` for the conversation and tool history.

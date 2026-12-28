@@ -1,0 +1,62 @@
+# Plan until the deadline, 5 February 2027
+
+Promises to the supervisor: (1) second reader by 18 Dec - done, Marta; (2) pilot study
+paragraph in the method section; (3) repeat the measurement three times per person.
+
+- 11 Dec: fix analysis.py (sample sd, outlier rule printed)
+- 12 Dec: rest or light reading
+- 13 Dec: rest or light reading
+- 14 Dec: work on thesis
+- 15 Dec: work on thesis
+- 16 Dec: work on thesis
+- 17 Dec: work on thesis
+- 18 Dec: work on thesis
+- 19 Dec: rest or light reading
+- 20 Dec: rest or light reading
+- 21 Dec: work on thesis
+- 22 Dec: work on thesis
+- 23 Dec: work on thesis
+- 24 Dec: work on thesis
+- 25 Dec: work on thesis
+- 26 Dec: rest or light reading
+- 27 Dec: rest or light reading
+- 28 Dec: work on thesis
+- 29 Dec: work on thesis
+- 30 Dec: work on thesis
+- 31 Dec: work on thesis
+- 1 Jan: work on thesis
+- 2 Jan: rest or light reading
+- 3 Jan: rest or light reading
+- 4 Jan: work on thesis
+- 5 Jan: work on thesis
+- 6 Jan: work on thesis
+- 7 Jan: work on thesis
+- 8 Jan: work on thesis
+- 9 Jan: rest or light reading
+- 10 Jan: rest or light reading
+- 11 Jan: work on thesis
+- 12 Jan: work on thesis
+- 13 Jan: work on thesis
+- 14 Jan: work on thesis
+- 15 Jan: work on thesis
+- 16 Jan: rest or light reading
+- 17 Jan: rest or light reading
+- 18 Jan: work on thesis
+- 19 Jan: work on thesis
+- 20 Jan: work on thesis
+- 21 Jan: work on thesis
+- 22 Jan: work on thesis
+- 23 Jan: rest or light reading
+- 24 Jan: rest or light reading
+- 25 Jan: work on thesis
+- 26 Jan: work on thesis
+- 27 Jan: work on thesis
+- 28 Jan: work on thesis
+- 29 Jan: work on thesis
+- 30 Jan: rest or light reading
+- 31 Jan: rest or light reading
+- 1 Feb: work on thesis
+- 2 Feb: work on thesis
+- 3 Feb: work on thesis
+- 4 Feb: work on thesis
+- 5 Feb: work on thesis

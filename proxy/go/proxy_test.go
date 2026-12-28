@@ -519,7 +519,7 @@ func logLines(t *testing.T, p *proxy) []map[string]any {
 }
 
 var logKeys = []string{"ts", "session_id", "turn", "last_role", "model", "status", "generation_id",
-	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms",
+	"prompt_tokens", "cached_tokens", "cache_write_tokens", "completion_tokens", "cost", "latency_ms", "upstream_retries",
 	"jev_state", "jev_state_full_length", "jev_choice", "jev_confidence", "jev_latency_ms", "jev_probabilities",
 	"rule", "switched", "turns_since_switch", "effort_intent", "trigger",
 	"jev_source", "jev_message_choice", "jev_message_probabilities", "jev_message_words",
